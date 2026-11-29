@@ -27,9 +27,9 @@ from resource_probe import RESOURCE_CHECKS
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "workers/media"))
-from artifact_protocol import CHUNK_BYTES, decode_object
+from artifact_protocol import CHUNK_BYTES, MAX_ARTIFACT_BYTES, MAX_BUNDLE_BYTES, decode_object, read_bundle
 from decoder_container import IMAGE_ID, DecoderCancelled, container_stream, docker
-from runner_executor import DecoderExecutor
+from runner_executor import ANALYSIS_REQUEST, DecoderExecutor
 from runner_service import serve_runner
 
 FIXTURE = ROOT / "packages/test-fixtures/nightdrift-original.mp4"
@@ -335,6 +335,132 @@ def make_audio_budget_fixture(path: Path) -> None:
     )
 
 
+def check_proxy_workload(image: str, root: Path, original: Path) -> dict:
+    source = root / "proxy-workload.mp4"
+    fixture_cap = 32 << 20
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-nostdin",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-stream_loop",
+            "2",
+            "-i",
+            str(original),
+            "-t",
+            "72",
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0",
+            "-c",
+            "copy",
+            "-movflags",
+            "+faststart",
+            "-fs",
+            str(fixture_cap),
+            str(source),
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=20,
+        check=True,
+    )
+    source_bytes = source.stat().st_size
+    require(0 < source_bytes < min(fixture_cap, MAX_SOURCE_BYTES), "proxy workload exceeds fixture cap")
+    source.chmod(0o444)
+    digest = hash_file(source)
+    width, height, duration, audio, codec = host_probe(source)
+    require(
+        (width, height, audio, codec) == (1280, 720, True, "h264") and abs(duration - 72000) <= 125,
+        "unexpected proxy workload source metadata",
+    )
+
+    destination = root / "proxy-workload-artifacts"
+    driver = Path(__file__).with_name("proxy_workload_probe.py").read_text(encoding="utf-8")
+    started = time.monotonic_ns()
+    with container_stream(
+        image,
+        source,
+        ANALYSIS_REQUEST,
+        entrypoint="/usr/bin/python3",
+        args=("-I", "-B", "-u", "-c", driver),
+    ) as run:
+        sample = run.stdout.readline(1025)
+        require(1 < len(sample) <= 1024 and sample.endswith(b"\n"), "invalid proxy workload sample")
+        metrics = decode_object(sample)
+        result = read_bundle(run.stdout, destination, "analyze")
+    elapsed_ms = (time.monotonic_ns() - started + 999_999) // 1_000_000
+
+    require(
+        metrics.keys() == {"wavBytes", "scratchUsedBytes", "scratchCapacityBytes", "fileLimitBytes"}
+        and all(type(value) is int and value > 0 for value in metrics.values()),
+        "invalid proxy workload metrics",
+    )
+    require(
+        metrics["fileLimitBytes"] == 64 << 20
+        and metrics["scratchCapacityBytes"] == 192 << 20
+        and metrics["scratchUsedBytes"] <= metrics["scratchCapacityBytes"]
+        and 1_000_000 <= metrics["wavBytes"] <= metrics["fileLimitBytes"],
+        "unexpected proxy workload file or scratch profile",
+    )
+    metadata = result["metadata"]
+    fps = metadata["fps"]
+    require(
+        (
+            metadata["width"],
+            metadata["height"],
+            metadata["durationMs"],
+            metadata["hasAudio"],
+            metadata["codec"],
+        )
+        == (width, height, duration, audio, codec)
+        and type(fps) in (int, float)
+        and 29.9 <= fps <= 30.1,
+        "analyzed proxy workload source differs from the original",
+    )
+    artifact_bytes = {}
+    for artifact in sorted(destination.iterdir()):
+        check_private_artifact(artifact)
+        artifact_bytes[artifact.name] = artifact.stat().st_size
+    bundle_artifact_bytes = sum(artifact_bytes.values())
+    require(
+        "proxy.mp4" in artifact_bytes
+        and all(0 < size <= MAX_ARTIFACT_BYTES for size in artifact_bytes.values())
+        and 0 < bundle_artifact_bytes <= MAX_BUNDLE_BYTES,
+        "proxy workload artifacts exceed the bundle limits",
+    )
+    require(0 < elapsed_ms < 75_000, "proxy workload lifecycle exceeded the decoder watchdog budget")
+    proxy = destination / "proxy.mp4"
+    proxy_width, proxy_height, proxy_duration, proxy_audio, proxy_codec = host_probe(proxy)
+    require(
+        (proxy_width, proxy_height, proxy_audio, proxy_codec) == (640, 360, True, "h264")
+        and abs(proxy_duration - duration) <= 150,
+        "proxy workload output has unexpected metadata",
+    )
+    check_decode(proxy)
+    require(hash_file(source) == digest, "proxy workload source changed")
+    return {
+        "source": {
+            "bytes": source_bytes,
+            "width": width,
+            "height": height,
+            "durationMs": duration,
+            "fps": fps,
+        },
+        "artifactBytes": artifact_bytes,
+        "bundleArtifactBytes": bundle_artifact_bytes,
+        "bundleArtifactLimitBytes": MAX_BUNDLE_BYTES,
+        "ownedLifecycleMs": elapsed_ms,
+        "attachWatchdogMs": 75_000,
+        "scratchAtBundle": metrics,
+    }
+
+
 def check_runner_service(image: str, root: Path, source: Path) -> int:
     socket_root, staging_root = root / "sockets", root / "runner-staging"
     analysis_receiving_root, render_receiving_root = root / "analyze", root / "render"
@@ -604,6 +730,7 @@ def run_smoke(image: str, *, verify_job_lease: bool = False) -> None:
         check_resources(image, source)
         check_cancellation(image, source)
         analyze_artifacts = check_runner_service(image, root, source)
+        proxy_workload = check_proxy_workload(image, root, source)
         check_post_intake_cancellation(image, root, source, verify_job_lease=verify_job_lease)
         require(hash_file(source) == initial_hash, "mounted synthetic source bytes changed")
     require(hash_file(FIXTURE) == initial_hash, "synthetic fixture bytes changed")
@@ -626,6 +753,7 @@ def run_smoke(image: str, *, verify_job_lease: bool = False) -> None:
                 "runnerExecutorVerified": True,
                 "isolatedMediaExecutorVerified": True,
                 "audioAnalysisBudgetVerified": True,
+                "proxyWorkload": proxy_workload,
                 "postIntakeCancellationVerified": True,
                 "isolatedJobLeaseVerified": verify_job_lease,
                 "analyzeArtifacts": analyze_artifacts,

@@ -46,8 +46,10 @@ target TLS verification remains open in [#28](https://github.com/jaydenpiao/clip
   job lease, verifies owned decoder cleanup and no stale publication, then
   decodes the same approved render after retry. Isolated probing and analysis
   refuse sources whose projected WAV size exceeds the 64 MiB analysis file
-  ceiling. Startup still selects native decoding. Complete deployment
-  wiring and qualify the actual production workload before selecting isolation.
+  ceiling. Hosted smoke also measures a 72-second proxy workload's artifact
+  sizes, scratch allocation at bundle emission, and owned container runtime.
+  Startup still selects native decoding. Complete deployment wiring and
+  qualify the actual production workload before selecting isolation.
 - Add [durable resumable ingest #3](https://github.com/jaydenpiao/cliplane/issues/3) and
   separate job execution for managed hosting. Complete [account lifecycle #8](https://github.com/jaydenpiao/cliplane/issues/8)
   and [restore and rollback drills #19](https://github.com/jaydenpiao/cliplane/issues/19).
