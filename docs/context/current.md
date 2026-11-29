@@ -42,10 +42,11 @@ target TLS verification remains open in [#28](https://github.com/jaydenpiao/clip
   container cleanup. Hosted smoke verifies cancellation when an accepted
   private client disconnects. The isolated `MediaExecutor` maps all three
   private clients to the existing app contract and installs validated artifacts
-  in private attempt paths. Complete deployment wiring and verify the job lease
-  cancellation and publication path. Startup still selects native decoding.
-  Qualify the production runtime and workload profile before selecting the
-  isolated backend.
+  in private attempt paths. Hosted smoke expires an accepted render's real
+  job lease, verifies owned decoder cleanup and no stale publication, then
+  decodes the same approved render after retry. Startup still selects native
+  decoding. Complete deployment wiring and qualify the production runtime and
+  workload profile before selecting the isolated backend.
 - Add [durable resumable ingest #3](https://github.com/jaydenpiao/cliplane/issues/3) and
   separate job execution for managed hosting. Complete [account lifecycle #8](https://github.com/jaydenpiao/cliplane/issues/8)
   and [restore and rollback drills #19](https://github.com/jaydenpiao/cliplane/issues/19).
