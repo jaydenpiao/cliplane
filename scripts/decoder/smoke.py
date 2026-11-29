@@ -395,21 +395,45 @@ def check_runner_service(image: str, root: Path, source: Path) -> int:
     return len(candidates) + 2
 
 
-def check_post_intake_cancellation(image: str, root: Path, source: Path) -> None:
+def disconnect_render_client(endpoint: Path, source: Path, request: dict, accepted: Event) -> None:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(10)
+        client.connect(str(endpoint))
+        encoded = json.dumps(request).encode("utf-8")
+        client.sendall(len(encoded).to_bytes(4, "big") + encoded)
+        with source.open("rb") as content:
+            client.sendall(os.fstat(content.fileno()).st_size.to_bytes(4, "big"))
+            while chunk := content.read(CHUNK_BYTES):
+                client.sendall(chunk)
+        client.shutdown(socket.SHUT_WR)
+        require(accepted.wait(15), "render did not reach the post-intake witness")
+
+
+def check_post_intake_cancellation(
+    image: str, root: Path, source: Path, *, verify_job_lease: bool = False
+) -> None:
     socket_root, staging_root = root / "cancel-sockets", root / "cancel-staging"
     socket_root.mkdir(mode=0o700)
     staging_root.mkdir(mode=0o700)
+    store_root = root / "job-store"
+    ready_marker = root / "accepted-job"
     accepted, verified = Event(), Event()
     source_hash = hash_file(source)
     request = {"version": 1, "operation": "render", "plan": fixture_render_plan()}
     decoder = DecoderExecutor(image)
+    render_calls = 0
 
     def probe(staged: Path, cancelled: Callable[[], bool]) -> dict:
         require(hash_file(staged) == source_hash, "reused service received different source bytes")
         return decoder.probe(staged, cancelled=cancelled)
 
     def render(staged: Path, output_dir: Path, received: dict, cancelled: Callable[[], bool]) -> dict:
+        nonlocal render_calls
+        render_calls += 1
         require(received == request and hash_file(staged) == source_hash, "invalid cancellation fixture")
+        if render_calls > 1:
+            require(verify_job_lease and render_calls == 2 and verified.is_set(), "unexpected render retry")
+            return decoder.render(staged, output_dir, received, cancelled=cancelled)
         token = uuid.uuid4().hex
         script = Path(__file__).with_name("cancellation_probe.py").read_bytes()
         descendant = None
@@ -435,6 +459,8 @@ def check_post_intake_cancellation(image: str, root: Path, source: Path) -> None
                 output_dir.mkdir(mode=0o700)
                 (output_dir / "render.mp4").write_bytes(b"tentative synthetic data")
                 accepted.set()
+                if verify_job_lease:
+                    ready_marker.touch(mode=0o600, exist_ok=False)
                 run.stdout.read(1)
                 raise SmokeError("post-intake cancellation did not interrupt the output read")
         except DecoderCancelled:
@@ -459,28 +485,46 @@ def check_post_intake_cancellation(image: str, root: Path, source: Path) -> None
         return decoder.analyze(staged, output_dir, cancelled=cancelled)
 
     with running_service(socket_root, staging_root, os.geteuid(), probe, analyze, render):
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-            client.settimeout(10)
-            client.connect(str(socket_root / "render.sock"))
-            encoded = json.dumps(request).encode("utf-8")
-            client.sendall(len(encoded).to_bytes(4, "big") + encoded)
-            with source.open("rb") as content:
-                client.sendall(os.fstat(content.fileno()).st_size.to_bytes(4, "big"))
-                while chunk := content.read(CHUNK_BYTES):
-                    client.sendall(chunk)
-            client.shutdown(socket.SHUT_WR)
-            require(accepted.wait(15), "render did not reach the post-intake witness")
-        require(verified.wait(20), "disconnect did not promptly remove the accepted decoder")
-        reply = probe_over_service(socket_root / "probe.sock", source)
-        require(
-            reply.get("status") == "ok" and reply["metadata"]["durationMs"] == 24000, "runner reuse failed"
-        )
+        if verify_job_lease:
+            store_root.mkdir(mode=0o700)
+            receipt = call_runner(
+                socket_root,
+                "scripts/decoder/isolated-job-lease-smoke.ts",
+                [
+                    str(source),
+                    str(store_root),
+                    str(ready_marker),
+                    json.dumps(request["plan"], allow_nan=False),
+                ],
+            )
+            require(verified.is_set() and render_calls == 2, "job lease cancellation and retry not verified")
+            key = receipt.get("export")
+            if receipt.keys() != {"export"} or not isinstance(key, str):
+                raise SmokeError("invalid render publication")
+            exported = store_root / key
+            require(
+                exported.resolve(strict=True).is_relative_to(store_root.resolve()),
+                "render path escaped its fixture store",
+            )
+            check_private_artifact(exported)
+            require(host_probe(exported) == (720, 1280, 2000, False, "h264"), "invalid retried export")
+            check_decode(exported)
+        else:
+            disconnect_render_client(socket_root / "render.sock", source, request, accepted)
+            require(verified.wait(20), "disconnect did not promptly remove the accepted decoder")
+            reply = probe_over_service(socket_root / "probe.sock", source)
+            require(
+                reply.get("status") == "ok" and reply["metadata"]["durationMs"] == 24000,
+                "runner reuse failed",
+            )
         require(not any(staging_root.iterdir()), "cancelled attempt staging remains")
     require(hash_file(source) == source_hash, "cancelled request changed the source")
 
 
-def run_smoke(image: str) -> None:
+def run_smoke(image: str, *, verify_job_lease: bool = False) -> None:
     require(IMAGE_ID.fullmatch(image) is not None, "expected a full immutable Docker image ID")
+    if verify_job_lease:
+        require(bool(os.environ.get("TEST_DATABASE_URL")), "job lease smoke requires a disposable database")
     subprocess.run(
         ["npm", "run", "--silent", "decoder:preflight", "--", "--image", image],
         cwd=ROOT,
@@ -505,7 +549,7 @@ def run_smoke(image: str) -> None:
         check_resources(image, source)
         check_cancellation(image, source)
         analyze_artifacts = check_runner_service(image, root, source)
-        check_post_intake_cancellation(image, root, source)
+        check_post_intake_cancellation(image, root, source, verify_job_lease=verify_job_lease)
         require(hash_file(source) == initial_hash, "mounted synthetic source bytes changed")
     require(hash_file(FIXTURE) == initial_hash, "synthetic fixture bytes changed")
     print(
@@ -527,6 +571,7 @@ def run_smoke(image: str) -> None:
                 "runnerExecutorVerified": True,
                 "isolatedMediaExecutorVerified": True,
                 "postIntakeCancellationVerified": True,
+                "isolatedJobLeaseVerified": verify_job_lease,
                 "analyzeArtifacts": analyze_artifacts,
                 "render": {"width": 720, "height": 1280, "durationMs": 2000, "hasAudio": False},
                 "sourceUnchanged": True,
@@ -538,9 +583,10 @@ def run_smoke(image: str) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", required=True, help="trusted, built decoder image SHA-256 ID")
+    parser.add_argument("--job-lease", action="store_true", help="verify JobRunner with TEST_DATABASE_URL")
     args = parser.parse_args()
     try:
-        run_smoke(args.image)
+        run_smoke(args.image, verify_job_lease=args.job_lease)
     except SmokeError as error:
         print(f"Decoder smoke failed: {error}", file=sys.stderr)
         return 1

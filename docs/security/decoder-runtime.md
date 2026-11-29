@@ -160,8 +160,11 @@ The transport discards tentative output and source staging. Hosted smoke
 observes a live descendant before disconnecting the client, confirms that
 the owned container and descendant exited, and reuses the same service.
 
-Deployment configuration and app selection, including job lease cancellation
-through the private runner, remain open.
+Hosted CI drives the same cancellation witness through the real `JobRunner`
+and isolated executor with a disposable PostgreSQL schema. It expires only the
+first render's active lease after the container has accepted the job. That
+worker leaves no attempt file or rendered row. The same approved job then
+publishes one decoded export under a fresh lease on the same runner.
 
 ## Application execution
 
@@ -180,7 +183,7 @@ attempt paths. On failure or cancellation it removes its own incomplete output
 and scratch. The job's lease and approval checks control publication.
 
 Startup currently selects the native worker. Production selection requires
-deployment and workload qualification, including lease cancellation and
-publication through the isolated executor. The smoke continues to report
+deployment and qualification of the actual workload and runtime profile.
+The hosted lease-loss test uses a bounded synthetic render. The smoke reports
 `decoderIsolationQualified: false`. The local rootless driver-none daemon
 fails controller preflight.
