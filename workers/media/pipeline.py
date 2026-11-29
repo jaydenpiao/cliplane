@@ -17,6 +17,7 @@ from pathlib import Path
 
 FORMATS = "mov,matroska,webm,avi,mpeg,mpegts,ogg"
 TIMEOUT = int(os.environ.get("MEDIA_TIMEOUT_SECONDS", "1800"))
+ANALYSIS_PCM_SAMPLE_RATE = 8000
 # EX_DATAERR is reserved for a rejected probe; CPython can exit 2 before the worker starts.
 PROBE_INPUT_REJECTED = 65
 # FFprobe reports AVERROR_INVALIDDATA for bad input and EINVAL for a disallowed demuxer.
@@ -232,11 +233,20 @@ def candidate_windows(
     return suppress(windows)
 
 
-def analyze(source: str | Path, output_dir: Path) -> dict:
+def require_analysis_audio_budget(metadata: dict, pcm_file_limit_bytes: int) -> None:
+    # Round up samples and reserve 4 KiB for the WAV header. PCM is mono s16le.
+    samples = (metadata["durationMs"] * ANALYSIS_PCM_SAMPLE_RATE + 999) // 1000
+    if metadata["hasAudio"] and samples * 2 + 4096 > pcm_file_limit_bytes:
+        raise ValueError("Projected analysis WAV exceeds the isolated file budget")
+
+
+def analyze(source: str | Path, output_dir: Path, *, pcm_file_limit_bytes: int | None = None) -> dict:
     started = time.monotonic()
     path = local_file(source)
     output_dir.mkdir(parents=True, exist_ok=True)
     metadata = probe(path)
+    if pcm_file_limit_bytes is not None:
+        require_analysis_audio_budget(metadata, pcm_file_limit_bytes)
     duration = metadata["durationMs"] / 1000
     proxy = output_dir / "proxy.mp4"
     run(
@@ -275,7 +285,7 @@ def analyze(source: str | Path, output_dir: Path) -> dict:
                 "-ac",
                 "1",
                 "-ar",
-                "8000",
+                str(ANALYSIS_PCM_SAMPLE_RATE),
                 "-af",
                 "aresample=async=1:first_pts=0",
                 "-c:a",
@@ -284,7 +294,7 @@ def analyze(source: str | Path, output_dir: Path) -> dict:
             ]
         )
         with wave.open(str(audio), "rb") as wav:
-            while chunk := wav.readframes(8000):
+            while chunk := wav.readframes(ANALYSIS_PCM_SAMPLE_RATE):
                 values = array("h", chunk)
                 if sys.byteorder != "little":
                     values.byteswap()
