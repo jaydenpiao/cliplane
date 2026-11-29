@@ -1,4 +1,4 @@
-"""CI smoke for one trusted synthetic fixture and one built decoder image."""
+"""CI smoke for trusted synthetic fixtures and one built decoder image."""
 
 import argparse
 import hashlib
@@ -22,7 +22,7 @@ from threading import Event
 
 from boundary_probe import BOUNDARY_CHECKS, UNMOUNTED_SOURCE_NAME
 from cancellation_probe import CANCELLATION_CHILD_PREFIX, CANCELLATION_READY
-from probe_transport import MAX_RESPONSE_BYTES
+from probe_transport import MAX_RESPONSE_BYTES, MAX_SOURCE_BYTES
 from resource_probe import RESOURCE_CHECKS
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -287,6 +287,54 @@ def fixture_render_plan() -> dict:
     }
 
 
+def make_audio_budget_fixture(path: Path) -> None:
+    seconds = 4200
+    max_bytes = min(4 << 20, MAX_SOURCE_BYTES)
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=16x16:r=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=8000:cl=mono",
+            "-t",
+            str(seconds),
+            "-threads",
+            "1",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "8k",
+            "-fs",
+            str(max_bytes),
+            str(path),
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=25,
+        check=True,
+    )
+    require(0 < path.stat().st_size < max_bytes, "audio budget fixture exceeds its encoded size cap")
+    require(
+        host_probe(path) == (16, 16, seconds * 1000, True, "h264"),
+        "audio budget fixture metadata did not match",
+    )
+
+
 def check_runner_service(image: str, root: Path, source: Path) -> int:
     socket_root, staging_root = root / "sockets", root / "runner-staging"
     analysis_receiving_root, render_receiving_root = root / "analyze", root / "render"
@@ -298,6 +346,9 @@ def check_runner_service(image: str, root: Path, source: Path) -> int:
     original_hash = hash_file(source)
     invalid = root / "invalid-media"
     invalid.write_bytes(b"not a supported media container")
+    over_audio_budget = root / "over-audio-budget.mp4"
+    make_audio_budget_fixture(over_audio_budget)
+    over_audio_budget_hash = hash_file(over_audio_budget)
     decoder = DecoderExecutor(image)
     calls: list[tuple[str, str]] = []
     plan = fixture_render_plan()
@@ -323,6 +374,7 @@ def check_runner_service(image: str, root: Path, source: Path) -> int:
             [
                 str(source),
                 str(invalid),
+                str(over_audio_budget),
                 str(analyze_dir),
                 str(render_path),
                 json.dumps(plan, allow_nan=False),
@@ -339,6 +391,8 @@ def check_runner_service(image: str, root: Path, source: Path) -> int:
         == [
             ("probe", original_hash),
             ("probe", hash_file(invalid)),
+            ("probe", over_audio_budget_hash),
+            ("analyze", over_audio_budget_hash),
             ("analyze", original_hash),
             ("render", original_hash),
         ],
@@ -392,6 +446,7 @@ def check_runner_service(image: str, root: Path, source: Path) -> int:
     )
     check_decode(render_path)
     require(hash_file(source) == original_hash, "service source bytes changed")
+    require(hash_file(over_audio_budget) == over_audio_budget_hash, "audio budget fixture bytes changed")
     return len(candidates) + 2
 
 
@@ -570,6 +625,7 @@ def run_smoke(image: str, *, verify_job_lease: bool = False) -> None:
                 "runnerServiceVerified": True,
                 "runnerExecutorVerified": True,
                 "isolatedMediaExecutorVerified": True,
+                "audioAnalysisBudgetVerified": True,
                 "postIntakeCancellationVerified": True,
                 "isolatedJobLeaseVerified": verify_job_lease,
                 "analyzeArtifacts": analyze_artifacts,

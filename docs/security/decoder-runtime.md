@@ -187,3 +187,26 @@ deployment and qualification of the actual workload and runtime profile.
 The hosted lease-loss test uses a bounded synthetic render. The smoke reports
 `decoderIsolationQualified: false`. The local rootless driver-none daemon
 fails controller preflight.
+
+## Isolated audio analysis budget
+
+Native upload defaults to a 2 GiB limit and its probe accepts up to 12 hours.
+The hosted private runner accepts one source up to 64 MiB and gives intake
+10 seconds. Decoder scratch is capped at 192 MiB. Each output file is capped
+at 64 MiB and the returned artifact bundle at 96 MiB, with a separate 1 MiB
+manifest limit. An attached decoder has a 75-second watchdog. Each TypeScript
+client has a 120-second total deadline, and jobs also respect their lease.
+
+Analysis writes a mono 8 kHz, signed 16-bit WAV at 16,000 bytes per second.
+Given the probed source duration and an audio track, the isolated decoder
+checks the projected WAV size plus 4 KiB of header reserve against the 64 MiB
+file ceiling. It refuses projections above that ceiling during upload probing
+and before starting analysis. Over-budget requests return backend unavailable.
+Native decoding keeps its existing policy.
+
+This projection checks one working file against the file size limit. It uses
+the full reported source duration, so it can conservatively reject a shorter
+audio track in a long recording. Actual stream timestamps, proxy output,
+combined scratch and memory use, and time to decode still require verification.
+Hosted CI uses a small encoded 70-minute synthetic audio/video file to verify
+refusal and retains the real 24-second analysis and render checks.

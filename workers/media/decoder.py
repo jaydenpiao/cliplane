@@ -6,11 +6,20 @@ from pathlib import Path
 from typing import BinaryIO
 
 from artifact_protocol import BundleError, decode_object, write_bundle
-from pipeline import PROBE_INPUT_REJECTED, UnsupportedMediaError, analyze, probe, render
+from pipeline import (
+    PROBE_INPUT_REJECTED,
+    UnsupportedMediaError,
+    analyze,
+    probe,
+    render,
+    require_analysis_audio_budget,
+)
 
 SOURCE = Path("/input/source")
 WORK = Path("/work")
 MAX_REQUEST_BYTES = 1024 * 1024
+# Matches the isolated runner's RLIMIT_FSIZE. This is a projection, and the kernel enforces the cap.
+PCM_FILE_LIMIT_BYTES = 64 << 20
 
 
 def read_request(stream: BinaryIO) -> dict:
@@ -42,8 +51,9 @@ def run_job(request_stream: BinaryIO, bundle_stream: BinaryIO) -> int:
                 result = probe(SOURCE)
             except UnsupportedMediaError:
                 return PROBE_INPUT_REJECTED
+            require_analysis_audio_budget(result, PCM_FILE_LIMIT_BYTES)
         elif operation == "analyze":
-            result = analyze(SOURCE, output_dir)
+            result = analyze(SOURCE, output_dir, pcm_file_limit_bytes=PCM_FILE_LIMIT_BYTES)
         else:
             result = render(SOURCE, output_dir / "render.mp4", request["plan"])
         write_bundle(bundle_stream, operation, result, output_dir)
