@@ -94,7 +94,13 @@ produces `unsupported`.
 
 The client closes its connection on error, cancellation or deadline. Accepted
 probe work uses the existing container deadline and owned-container cleanup.
-The 64 MiB transport limit applies to this probe profile.
+The 64 MiB transport limit applies to this probe profile. Hosted smoke pads a
+copy of the original clip with a sparse MP4 free box. The real client and
+runner accept exactly 64 MiB, preserve probe metadata, and dispatch the exact
+source bytes to the decoder. At 64 MiB plus one byte the client returns
+unavailable. The runner independently rejects that declared length before
+reading a body. Neither rejection dispatches decoder work. The smoke verifies
+unchanged source hashes and empty staging.
 
 ## Private analysis transport
 

@@ -48,7 +48,8 @@ target TLS verification remains open in [#28](https://github.com/jaydenpiao/clip
   refuse sources whose projected WAV size exceeds the 64 MiB analysis file
   ceiling. Hosted smoke measures artifact sizes, scratch at bundle emission,
   and owned container runtime for a 72-second proxy workload and the
-  20-second portrait render published by the approved lease retry.
+  20-second portrait render published by the approved lease retry. It also
+  verifies the exact 64 MiB probe transport boundary against valid media.
   Startup still selects native decoding. Complete deployment wiring and
   qualify the actual production workload before selecting isolation.
 - Add [durable resumable ingest #3](https://github.com/jaydenpiao/cliplane/issues/3) and
