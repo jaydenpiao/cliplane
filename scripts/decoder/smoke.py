@@ -335,6 +335,66 @@ def make_audio_budget_fixture(path: Path) -> None:
     )
 
 
+def measure_decoder_workload(
+    image: str,
+    source: Path,
+    destination: Path,
+    request: bytes,
+    operation: str,
+    *,
+    cancelled: Callable[[], bool] | None = None,
+) -> tuple[dict, dict]:
+    driver = Path(__file__).with_name("workload_probe.py").read_text(encoding="utf-8")
+    started = time.monotonic_ns()
+    with container_stream(
+        image,
+        source,
+        request,
+        entrypoint="/usr/bin/python3",
+        args=("-I", "-B", "-u", "-c", driver),
+        cancelled=cancelled,
+    ) as run:
+        sample = run.stdout.readline(1025)
+        require(1 < len(sample) <= 1024 and sample.endswith(b"\n"), "invalid decoder workload sample")
+        metrics = decode_object(sample)
+        result = read_bundle(run.stdout, destination, operation)
+    elapsed_ms = (time.monotonic_ns() - started + 999_999) // 1_000_000
+
+    metric_names = {"scratchUsedBytes", "scratchCapacityBytes", "fileLimitBytes"}
+    if operation == "analyze":
+        metric_names.add("wavBytes")
+    require(
+        metrics.keys() == metric_names
+        and all(type(value) is int and value > 0 for value in metrics.values()),
+        "invalid decoder workload metrics",
+    )
+    require(
+        metrics["fileLimitBytes"] == 64 << 20
+        and metrics["scratchCapacityBytes"] == 192 << 20
+        and metrics["scratchUsedBytes"] <= metrics["scratchCapacityBytes"],
+        "unexpected decoder workload file or scratch profile",
+    )
+    artifact_bytes = {}
+    for artifact in sorted(destination.iterdir()):
+        check_private_artifact(artifact)
+        artifact_bytes[artifact.name] = artifact.stat().st_size
+    bundle_artifact_bytes = sum(artifact_bytes.values())
+    require(
+        all(0 < size <= MAX_ARTIFACT_BYTES for size in artifact_bytes.values())
+        and 0 < bundle_artifact_bytes <= MAX_BUNDLE_BYTES,
+        "decoder workload artifacts exceed the bundle limits",
+    )
+    require(0 < elapsed_ms < 75_000, "decoder workload lifecycle exceeded the decoder watchdog budget")
+    return result, {
+        "artifactBytes": artifact_bytes,
+        "bundleArtifactBytes": bundle_artifact_bytes,
+        "bundleArtifactLimitBytes": MAX_BUNDLE_BYTES,
+        "ownedLifecycleMs": elapsed_ms,
+        "attachWatchdogMs": 75_000,
+        "scratchAtBundle": metrics,
+    }
+
+
 def check_proxy_workload(image: str, root: Path, original: Path) -> dict:
     source = root / "proxy-workload.mp4"
     fixture_cap = 32 << 20
@@ -381,33 +441,9 @@ def check_proxy_workload(image: str, root: Path, original: Path) -> dict:
     )
 
     destination = root / "proxy-workload-artifacts"
-    driver = Path(__file__).with_name("proxy_workload_probe.py").read_text(encoding="utf-8")
-    started = time.monotonic_ns()
-    with container_stream(
-        image,
-        source,
-        ANALYSIS_REQUEST,
-        entrypoint="/usr/bin/python3",
-        args=("-I", "-B", "-u", "-c", driver),
-    ) as run:
-        sample = run.stdout.readline(1025)
-        require(1 < len(sample) <= 1024 and sample.endswith(b"\n"), "invalid proxy workload sample")
-        metrics = decode_object(sample)
-        result = read_bundle(run.stdout, destination, "analyze")
-    elapsed_ms = (time.monotonic_ns() - started + 999_999) // 1_000_000
-
-    require(
-        metrics.keys() == {"wavBytes", "scratchUsedBytes", "scratchCapacityBytes", "fileLimitBytes"}
-        and all(type(value) is int and value > 0 for value in metrics.values()),
-        "invalid proxy workload metrics",
-    )
-    require(
-        metrics["fileLimitBytes"] == 64 << 20
-        and metrics["scratchCapacityBytes"] == 192 << 20
-        and metrics["scratchUsedBytes"] <= metrics["scratchCapacityBytes"]
-        and 1_000_000 <= metrics["wavBytes"] <= metrics["fileLimitBytes"],
-        "unexpected proxy workload file or scratch profile",
-    )
+    result, workload = measure_decoder_workload(image, source, destination, ANALYSIS_REQUEST, "analyze")
+    metrics = workload["scratchAtBundle"]
+    require(1_000_000 <= metrics["wavBytes"] <= metrics["fileLimitBytes"], "unexpected analysis WAV size")
     metadata = result["metadata"]
     fps = metadata["fps"]
     require(
@@ -423,18 +459,6 @@ def check_proxy_workload(image: str, root: Path, original: Path) -> dict:
         and 29.9 <= fps <= 30.1,
         "analyzed proxy workload source differs from the original",
     )
-    artifact_bytes = {}
-    for artifact in sorted(destination.iterdir()):
-        check_private_artifact(artifact)
-        artifact_bytes[artifact.name] = artifact.stat().st_size
-    bundle_artifact_bytes = sum(artifact_bytes.values())
-    require(
-        "proxy.mp4" in artifact_bytes
-        and all(0 < size <= MAX_ARTIFACT_BYTES for size in artifact_bytes.values())
-        and 0 < bundle_artifact_bytes <= MAX_BUNDLE_BYTES,
-        "proxy workload artifacts exceed the bundle limits",
-    )
-    require(0 < elapsed_ms < 75_000, "proxy workload lifecycle exceeded the decoder watchdog budget")
     proxy = destination / "proxy.mp4"
     proxy_width, proxy_height, proxy_duration, proxy_audio, proxy_codec = host_probe(proxy)
     require(
@@ -452,12 +476,7 @@ def check_proxy_workload(image: str, root: Path, original: Path) -> dict:
             "durationMs": duration,
             "fps": fps,
         },
-        "artifactBytes": artifact_bytes,
-        "bundleArtifactBytes": bundle_artifact_bytes,
-        "bundleArtifactLimitBytes": MAX_BUNDLE_BYTES,
-        "ownedLifecycleMs": elapsed_ms,
-        "attachWatchdogMs": 75_000,
-        "scratchAtBundle": metrics,
+        **workload,
     }
 
 
@@ -592,7 +611,7 @@ def disconnect_render_client(endpoint: Path, source: Path, request: dict, accept
 
 def check_post_intake_cancellation(
     image: str, root: Path, source: Path, *, verify_job_lease: bool = False
-) -> None:
+) -> dict | None:
     socket_root, staging_root = root / "cancel-sockets", root / "cancel-staging"
     socket_root.mkdir(mode=0o700)
     staging_root.mkdir(mode=0o700)
@@ -600,21 +619,31 @@ def check_post_intake_cancellation(
     ready_marker = root / "accepted-job"
     accepted, verified = Event(), Event()
     source_hash = hash_file(source)
-    request = {"version": 1, "operation": "render", "plan": fixture_render_plan()}
+    plan = fixture_render_plan()
+    if verify_job_lease:
+        plan.update(endMs=20800, muteAudio=False)
+    request = {"version": 1, "operation": "render", "plan": plan}
     decoder = DecoderExecutor(image)
     render_calls = 0
+    render_workload = None
+    render_digest = None
 
     def probe(staged: Path, cancelled: Callable[[], bool]) -> dict:
         require(hash_file(staged) == source_hash, "reused service received different source bytes")
         return decoder.probe(staged, cancelled=cancelled)
 
     def render(staged: Path, output_dir: Path, received: dict, cancelled: Callable[[], bool]) -> dict:
-        nonlocal render_calls
+        nonlocal render_calls, render_workload, render_digest
         render_calls += 1
         require(received == request and hash_file(staged) == source_hash, "invalid cancellation fixture")
         if render_calls > 1:
             require(verify_job_lease and render_calls == 2 and verified.is_set(), "unexpected render retry")
-            return decoder.render(staged, output_dir, received, cancelled=cancelled)
+            encoded = json.dumps(received, allow_nan=False, separators=(",", ":")).encode("utf-8")
+            result, render_workload = measure_decoder_workload(
+                image, staged, output_dir, encoded, "render", cancelled=cancelled
+            )
+            render_digest = hash_file(output_dir / "render.mp4")
+            return result
         token = uuid.uuid4().hex
         script = Path(__file__).with_name("cancellation_probe.py").read_bytes()
         descendant = None
@@ -675,7 +704,7 @@ def check_post_intake_cancellation(
                     str(source),
                     str(store_root),
                     str(ready_marker),
-                    json.dumps(request["plan"], allow_nan=False),
+                    json.dumps(plan, allow_nan=False),
                 ],
             )
             require(verified.is_set() and render_calls == 2, "job lease cancellation and retry not verified")
@@ -688,8 +717,26 @@ def check_post_intake_cancellation(
                 "render path escaped its fixture store",
             )
             check_private_artifact(exported)
-            require(host_probe(exported) == (720, 1280, 2000, False, "h264"), "invalid retried export")
+            if render_workload is None or render_digest is None:
+                raise SmokeError("missing render workload measurement")
+            require(
+                exported.stat().st_size == render_workload["artifactBytes"]["render.mp4"]
+                and hash_file(exported) == render_digest,
+                "published export differs from the measured artifact",
+            )
+            width, height, duration, audio, codec = host_probe(exported)
+            require(
+                (width, height, duration, audio, codec) == (720, 1280, 20000, True, "h264"),
+                "invalid retried export",
+            )
             check_decode(exported)
+            render_workload["output"] = {
+                "width": width,
+                "height": height,
+                "durationMs": duration,
+                "hasAudio": audio,
+                "codec": codec,
+            }
         else:
             disconnect_render_client(socket_root / "render.sock", source, request, accepted)
             require(verified.wait(20), "disconnect did not promptly remove the accepted decoder")
@@ -700,6 +747,7 @@ def check_post_intake_cancellation(
             )
         require(not any(staging_root.iterdir()), "cancelled attempt staging remains")
     require(hash_file(source) == source_hash, "cancelled request changed the source")
+    return render_workload
 
 
 def run_smoke(image: str, *, verify_job_lease: bool = False) -> None:
@@ -731,7 +779,9 @@ def run_smoke(image: str, *, verify_job_lease: bool = False) -> None:
         check_cancellation(image, source)
         analyze_artifacts = check_runner_service(image, root, source)
         proxy_workload = check_proxy_workload(image, root, source)
-        check_post_intake_cancellation(image, root, source, verify_job_lease=verify_job_lease)
+        render_workload = check_post_intake_cancellation(
+            image, root, source, verify_job_lease=verify_job_lease
+        )
         require(hash_file(source) == initial_hash, "mounted synthetic source bytes changed")
     require(hash_file(FIXTURE) == initial_hash, "synthetic fixture bytes changed")
     print(
@@ -754,6 +804,7 @@ def run_smoke(image: str, *, verify_job_lease: bool = False) -> None:
                 "isolatedMediaExecutorVerified": True,
                 "audioAnalysisBudgetVerified": True,
                 "proxyWorkload": proxy_workload,
+                "renderWorkload": render_workload,
                 "postIntakeCancellationVerified": True,
                 "isolatedJobLeaseVerified": verify_job_lease,
                 "analyzeArtifacts": analyze_artifacts,
