@@ -3,7 +3,7 @@ import { type FileHandle, open } from "node:fs/promises";
 import { createConnection, type Socket } from "node:net";
 import { pipeline } from "node:stream/promises";
 
-const MAX_SOURCE_BYTES = 64 * 1024 * 1024;
+export const MAX_SOURCE_BYTES = 64 * 1024 * 1024;
 const CHUNK_BYTES = 64 * 1024;
 const LENGTH_BYTES = 4;
 const MAX_REQUEST_FRAME_BYTES = 1024 * 1024 + LENGTH_BYTES;

@@ -402,6 +402,7 @@ describe("decoder controller preflight (fake engine protocol evidence)", () => {
       ["--image", "ubuntu:latest"],
       ["--image", image, "--anything"],
       ["--image", image, "--image", image],
+      ["--image", image, "--max-upload-bytes", "67108864"],
       ["--help", "--image", image],
     ].map((argv) => ({ argv })),
   )("rejects invalid CLI arguments before Docker", async ({ argv }) => {
@@ -419,11 +420,94 @@ describe("decoder controller preflight (fake engine protocol evidence)", () => {
     const fake = engine();
     const output: string[] = [];
     expect(await runPreflightCli(["--help"], (line) => output.push(line), fake.runner)).toBe(0);
+    expect(output[0]).toContain("--max-upload-bytes");
     expect(fake.calls).toEqual([]);
     output.length = 0;
     expect(await runPreflightCli(["--image", image], (line) => output.push(line), fake.runner)).toBe(0);
     expect(output).toHaveLength(1);
     expect(JSON.parse(output[0]).decoderIsolationQualified).toBe(false);
+  });
+});
+
+describe("source profile CLI preflight", () => {
+  it.each([1, 67_108_864])("accepts a %i-byte candidate without contacting Docker", async (bytes) => {
+    const fake = engine();
+    const output: string[] = [];
+    expect(
+      await runPreflightCli(["--max-upload-bytes", String(bytes)], (line) => output.push(line), fake.runner),
+    ).toBe(0);
+    expect(output).toHaveLength(1);
+    expect(JSON.parse(output[0])).toEqual({
+      schemaVersion: 1,
+      phase: "source-profile-preflight",
+      verdict: "preflight_passed",
+      decoderIsolationQualified: false,
+      maxSourceBytes: 67_108_864,
+      requestedMaxUploadBytes: bytes,
+      reasonCodes: [],
+    });
+    expect(fake.calls).toEqual([]);
+  });
+
+  it.each([67_108_865, 2_147_483_648])(
+    "rejects a %i-byte candidate above the transport cap",
+    async (bytes) => {
+      const fake = engine();
+      const output: string[] = [];
+      expect(
+        await runPreflightCli(
+          ["--max-upload-bytes", String(bytes)],
+          (line) => output.push(line),
+          fake.runner,
+        ),
+      ).toBe(2);
+      expect(output).toHaveLength(1);
+      expect(JSON.parse(output[0])).toEqual({
+        schemaVersion: 1,
+        phase: "source-profile-preflight",
+        verdict: "unsupported",
+        decoderIsolationQualified: false,
+        maxSourceBytes: 67_108_864,
+        requestedMaxUploadBytes: bytes,
+        reasonCodes: ["upload_limit_exceeds_transport"],
+      });
+      expect(fake.calls).toEqual([]);
+    },
+  );
+
+  it.each(
+    [
+      [],
+      [""],
+      ["0"],
+      ["-1"],
+      ["1.5"],
+      ["01"],
+      ["+1"],
+      [" 1"],
+      ["1\n"],
+      ["1e3"],
+      ["0x10"],
+      ["9007199254740992"],
+      ["private-input"],
+      ["67108864", "--image", image],
+    ].map((args) => ({ args })),
+  )("rejects malformed or mixed arguments %j without echoing input", async ({ args }) => {
+    const fake = engine();
+    const output: string[] = [];
+    expect(
+      await runPreflightCli(["--max-upload-bytes", ...args], (line) => output.push(line), fake.runner),
+    ).toBe(2);
+    expect(output).toHaveLength(1);
+    expect(JSON.parse(output[0])).toEqual({
+      schemaVersion: 1,
+      phase: "source-profile-preflight",
+      verdict: "unsupported",
+      decoderIsolationQualified: false,
+      maxSourceBytes: 67_108_864,
+      reasonCodes: ["invalid_arguments"],
+    });
+    expect(fake.calls).toEqual([]);
   });
 });
 
