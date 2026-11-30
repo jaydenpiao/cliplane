@@ -211,7 +211,7 @@ combined scratch and memory use, and time to decode still require verification.
 Hosted CI uses a small encoded 70-minute synthetic audio/video file to verify
 refusal and retains the real 24-second analysis and render checks.
 
-## Hosted proxy workload measurements
+## Hosted decoder workload measurements
 
 The smoke remuxes three copies of the original 24-second 720p clip into one
 72-second audio/video source. The owned decoder runs its normal analysis and
@@ -220,9 +220,15 @@ the WAV size, allocated `/work` bytes and scratch capacity immediately before
 bundle emission. The smoke verifies the real file limit, imports the validated
 artifacts, and decodes the full 640×360 proxy.
 
-The `proxyWorkload` CI record reports each artifact's size, the summed artifact
-payload against its 96 MiB budget, and elapsed time from container creation
-through verified removal. That elapsed time includes artifact import and
-provides a conservative comparison with the 75-second attach watchdog. The
-scratch sample covers one point during this fixture. Peak scratch, memory, and
-other source and render workloads still need measurement before deployment.
+The lease-loss smoke also measures the successful retry of a 20-second standard
+portrait crop with audio and a caption. The render job uses the fixture's exact
+approved edit and rights revisions. It publishes the same bytes measured in
+the bundle, and the smoke decodes the published 720×1280 file. The separate
+two-second render still checks the ordinary private artifact path.
+
+The `proxyWorkload` and `renderWorkload` CI records report each artifact's size,
+the summed payload against its 96 MiB budget, and elapsed time from container
+creation through verified removal. That elapsed time includes artifact import
+and provides a conservative comparison with the 75-second attach watchdog.
+The scratch samples cover one point during each fixture. Peak scratch, memory,
+and other source and render workloads still need measurement before deployment.
