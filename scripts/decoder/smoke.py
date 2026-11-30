@@ -480,6 +480,30 @@ def check_proxy_workload(image: str, root: Path, original: Path) -> dict:
     }
 
 
+def make_padded_mp4(source: Path, target: Path, size: int) -> str:
+    box_size = size - source.stat().st_size
+    require(8 <= box_size < 1 << 32, "invalid source-boundary fixture size")
+    with source.open("rb") as original, target.open("xb") as padded:
+        shutil.copyfileobj(original, padded, CHUNK_BYTES)
+        # A sized ISO BMFF free box leaves the original samples and metadata intact.
+        padded.write(box_size.to_bytes(4, "big") + b"free")
+        padded.truncate(size)
+    require(target.stat().st_size == size, "incorrect source-boundary fixture size")
+    return hash_file(target)
+
+
+def check_oversized_probe_header(endpoint: Path) -> None:
+    payload = b'{"status":"invalid_request"}'
+    expected = len(payload).to_bytes(4, "big") + payload
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(3)
+        client.connect(str(endpoint))
+        # Keep the write side open to verify that refusal precedes body reads.
+        client.sendall((MAX_SOURCE_BYTES + 1).to_bytes(4, "big"))
+        with client.makefile("rb") as response:
+            require(response.read(len(expected) + 1) == expected, "runner accepted an oversized declaration")
+
+
 def check_runner_service(image: str, root: Path, source: Path) -> int:
     socket_root, staging_root = root / "sockets", root / "runner-staging"
     analysis_receiving_root, render_receiving_root = root / "analyze", root / "render"
@@ -494,6 +518,11 @@ def check_runner_service(image: str, root: Path, source: Path) -> int:
     over_audio_budget = root / "over-audio-budget.mp4"
     make_audio_budget_fixture(over_audio_budget)
     over_audio_budget_hash = hash_file(over_audio_budget)
+    require(MAX_SOURCE_BYTES == 64 << 20, "unexpected private transport source limit")
+    source_limit = root / "source-at-limit.mp4"
+    source_over_limit = root / "source-over-limit.mp4"
+    source_limit_hash = make_padded_mp4(source, source_limit, MAX_SOURCE_BYTES)
+    source_over_limit_hash = make_padded_mp4(source, source_over_limit, MAX_SOURCE_BYTES + 1)
     decoder = DecoderExecutor(image)
     calls: list[tuple[str, str]] = []
     plan = fixture_render_plan()
@@ -525,6 +554,17 @@ def check_runner_service(image: str, root: Path, source: Path) -> int:
                 json.dumps(plan, allow_nan=False),
             ],
         )
+        endpoint = socket_root / "probe.sock"
+        require(
+            probe_over_service(endpoint, source_limit) == {"status": "ok", "metadata": reply["metadata"]},
+            "source at the transport limit did not preserve probe metadata",
+        )
+        require(
+            probe_over_service(endpoint, source_over_limit) == {"status": "unavailable"},
+            "client accepted an oversized source",
+        )
+        check_oversized_probe_header(endpoint)
+        require(not any(staging_root.iterdir()), "source-boundary check left runner staging")
 
     with running_service(socket_root, staging_root, uid ^ 1, probe, analyze, render):
         require(
@@ -540,6 +580,7 @@ def check_runner_service(image: str, root: Path, source: Path) -> int:
             ("analyze", over_audio_budget_hash),
             ("analyze", original_hash),
             ("render", original_hash),
+            ("probe", source_limit_hash),
         ],
         "runner did not dispatch exactly the authorized operations and source bytes",
     )
@@ -592,6 +633,11 @@ def check_runner_service(image: str, root: Path, source: Path) -> int:
     check_decode(render_path)
     require(hash_file(source) == original_hash, "service source bytes changed")
     require(hash_file(over_audio_budget) == over_audio_budget_hash, "audio budget fixture bytes changed")
+    require(
+        hash_file(source_limit) == source_limit_hash
+        and hash_file(source_over_limit) == source_over_limit_hash,
+        "source-boundary fixture bytes changed",
+    )
     return len(candidates) + 2
 
 
@@ -795,6 +841,11 @@ def run_smoke(image: str, *, verify_job_lease: bool = False) -> None:
                 "cancellationVerified": True,
                 "probeTransportVerified": True,
                 "probeListenerClientVerified": True,
+                "probeSourceBoundary": {
+                    "acceptedBytes": MAX_SOURCE_BYTES,
+                    "rejectedBytes": MAX_SOURCE_BYTES + 1,
+                    "oversizedHeaderStatus": "invalid_request",
+                },
                 "analysisTransportVerified": True,
                 "analysisClientVerified": True,
                 "renderTransportVerified": True,
