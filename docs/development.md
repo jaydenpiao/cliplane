@@ -68,6 +68,30 @@ covers the candidate byte limit. Controller checks, workload sizing, and
 deployment qualification still apply, and the report sets
 `decoderIsolationQualified: false`.
 
+## Private runner socket preflight
+
+Run this Linux check as the intended local client, in the same UID namespace
+as the runner. Pass the absolute canonical socket directory and the expected
+numeric runner UID.
+
+```sh
+python scripts/decoder/runner_readiness.py --socket-root /run/cliplane/runner --runner-uid 1001
+```
+
+Use the actual configured directory and UID in place of the example. The
+runner must own the directory. Group search is allowed. Group write and permissions
+for others are rejected. The check requires runner-owned sockets
+with mode `0660` for `probe.sock`, `analyze.sock` and `render.sock`. It rejects
+symlink paths and checks the live server UID on each bounded Unix connection.
+
+The command sends no data and closes each connection after reading its peer
+credentials. It exits 0 when all three endpoints pass or 2 on failure, with
+one JSON report under phase `runner-socket-preflight`. Readiness covers
+socket permissions, reachability and peer identity at the time of the check.
+The runner's allowed-client policy, decoder operations and production
+workload still require verification. The report sets
+`decoderIsolationQualified: false`.
+
 ## Tools, skills and plugins
 
 Inspect the current runtime catalog; availability changes between sessions.
