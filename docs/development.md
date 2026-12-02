@@ -54,6 +54,20 @@ and remaining behavioral tests. The hosted container job builds the dedicated
 media image, checks controller readback and processes the original synthetic
 fixture. See the [decoder runtime and smoke command](security/decoder-runtime.md).
 
+## Candidate decoder source profile
+
+Run `npm run --silent decoder:preflight -- --max-upload-bytes 67108864` to
+check a proposed `MAX_UPLOAD_BYTES` against the private runner's source limit.
+Pass a positive whole number in decimal bytes. The command reads that explicit
+value and prints one JSON report with phase `source-profile-preflight`. It exits
+0 for a limit up to 64 MiB, or 2 for invalid arguments or a larger limit. The
+native default of 2 GiB exceeds the isolated transport limit.
+
+The source profile check runs without Docker or the app. A passing result
+covers the candidate byte limit. Controller checks, workload sizing, and
+deployment qualification still apply, and the report sets
+`decoderIsolationQualified: false`.
+
 ## Tools, skills and plugins
 
 Inspect the current runtime catalog; availability changes between sessions.
