@@ -22,7 +22,7 @@ from threading import Event
 
 from boundary_probe import BOUNDARY_CHECKS, UNMOUNTED_SOURCE_NAME
 from cancellation_probe import CANCELLATION_CHILD_PREFIX, CANCELLATION_READY
-from probe_transport import MAX_RESPONSE_BYTES, MAX_SOURCE_BYTES
+from probe_transport import MAX_RESPONSE_BYTES, MAX_SOURCE_BYTES, receive_exact
 from resource_probe import RESOURCE_CHECKS
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -30,6 +30,7 @@ sys.path.insert(0, str(ROOT / "workers/media"))
 from artifact_protocol import CHUNK_BYTES, MAX_ARTIFACT_BYTES, MAX_BUNDLE_BYTES, decode_object, read_bundle
 from decoder_container import IMAGE_ID, DecoderCancelled, container_stream, docker
 from runner_executor import ANALYSIS_REQUEST, DecoderExecutor
+from runner_readiness import check_runner_readiness
 from runner_service import serve_runner
 
 FIXTURE = ROOT / "packages/test-fixtures/nightdrift-original.mp4"
@@ -549,6 +550,94 @@ def check_runner_socket_preflight(
     )
 
 
+def wait_for_runner_fixture(
+    process: subprocess.Popen[bytes], condition: Callable[[], bool], failure: str
+) -> None:
+    deadline = time.monotonic() + 10
+    while not condition():
+        require(process.poll() is None and time.monotonic() < deadline, failure)
+        time.sleep(0.02)
+
+
+def check_runner_host(image: str, root: Path, source: Path) -> None:
+    socket_root = root.resolve() / "host-sockets"
+    staging_root = root.resolve() / "host-staging"
+    socket_root.mkdir(mode=0o700)
+    staging_root.mkdir(mode=0o700)
+    uid = os.geteuid()
+    digest = hash_file(source)
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "scripts/decoder/runner_host.py",
+            "--image",
+            image,
+            "--socket-root",
+            str(socket_root),
+            "--staging-root",
+            str(staging_root),
+            "--allowed-uid",
+            str(uid),
+        ],
+        cwd=ROOT,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    endpoint = socket_root / "probe.sock"
+    try:
+        wait_for_runner_fixture(
+            process,
+            lambda: (
+                check_runner_readiness(str(socket_root), uid, check_probe_client=True).get(
+                    "probeClientAuthorizationVerified"
+                )
+                is True
+            ),
+            "foreground private runner did not become ready",
+        )
+        size = source.stat().st_size
+        require(0 < size <= MAX_SOURCE_BYTES, "foreground runner fixture exceeds source limit")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client, source.open("rb") as contents:
+            client.settimeout(5)
+            client.connect(str(endpoint))
+            client.sendall(size.to_bytes(4, "big"))
+            wait_for_runner_fixture(
+                process,
+                lambda: any(staging_root.glob("probe-*/source")),
+                "foreground runner did not accept probe intake",
+            )
+            # Request stop after intake starts and before allowing decoding to begin.
+            process.terminate()
+            while chunk := contents.read(CHUNK_BYTES):
+                client.sendall(chunk)
+            client.shutdown(socket.SHUT_WR)
+            deadline = time.monotonic() + 110
+            size = int.from_bytes(receive_exact(client, 4, deadline), "big")
+            require(0 < size <= MAX_RESPONSE_BYTES, "invalid foreground runner probe response length")
+            reply = decode_object(receive_exact(client, size, deadline))
+            require(reply.get("status") == "ok", "foreground runner did not drain the accepted probe")
+            metadata = reply["metadata"]
+            require(
+                (metadata["width"], metadata["height"], metadata["durationMs"], metadata["hasAudio"])
+                == (1280, 720, 24000, True),
+                "foreground runner returned unexpected probe metadata",
+            )
+        require(process.wait(timeout=10) == 0, "foreground runner did not exit cleanly after SIGTERM")
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=120)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+    require(not any(socket_root.iterdir()), "foreground runner left sockets after drain")
+    require(not any(staging_root.iterdir()), "foreground runner left staging after drain")
+    require(hash_file(source) == digest, "foreground runner changed its source")
+
+
 def check_runner_service(image: str, root: Path, source: Path) -> int:
     socket_root, staging_root = root / "sockets", root / "runner-staging"
     analysis_receiving_root, render_receiving_root = root / "analyze", root / "render"
@@ -874,6 +963,7 @@ def run_smoke(image: str, *, verify_job_lease: bool = False) -> None:
         check_resources(image, source)
         check_cancellation(image, source)
         analyze_artifacts = check_runner_service(image, root, source)
+        check_runner_host(image, root, source)
         proxy_workload = check_proxy_workload(image, root, source)
         render_workload = check_post_intake_cancellation(
             image, root, source, verify_job_lease=verify_job_lease
@@ -901,6 +991,7 @@ def run_smoke(image: str, *, verify_job_lease: bool = False) -> None:
                 "renderTransportVerified": True,
                 "renderClientVerified": True,
                 "runnerServiceVerified": True,
+                "runnerHostDrainVerified": True,
                 "runnerSocketPreflightVerified": True,
                 "probeClientAuthorizationVerified": True,
                 "runnerExecutorVerified": True,
