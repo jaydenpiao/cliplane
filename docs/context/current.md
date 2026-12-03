@@ -51,7 +51,9 @@ target TLS verification remains open in [#28](https://github.com/jaydenpiao/clip
   20-second portrait render published by the approved lease retry. It also
   verifies the exact 64 MiB probe transport boundary against valid media.
   An offline source profile preflight rejects candidate upload limits above
-  the 64 MiB private transport ceiling. Startup still selects native decoding.
+  the 64 MiB private transport ceiling. An operator socket preflight checks
+  the three fixed private listeners, their permissions and connected peer UID.
+  Startup still selects native decoding.
   Complete deployment wiring and qualify the actual production workload before
   selecting isolation.
 - Add [durable resumable ingest #3](https://github.com/jaydenpiao/cliplane/issues/3) and

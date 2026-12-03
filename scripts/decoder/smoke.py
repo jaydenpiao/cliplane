@@ -504,6 +504,36 @@ def check_oversized_probe_header(endpoint: Path) -> None:
             require(response.read(len(expected) + 1) == expected, "runner accepted an oversized declaration")
 
 
+def check_runner_socket_preflight(socket_root: Path, uid: int) -> None:
+    result = subprocess.run(
+        [
+            sys.executable,
+            "scripts/decoder/runner_readiness.py",
+            "--socket-root",
+            str(socket_root),
+            "--runner-uid",
+            str(uid),
+        ],
+        cwd=ROOT,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        timeout=10,
+        check=True,
+    )
+    require(
+        json.loads(result.stdout)
+        == {
+            "schemaVersion": 1,
+            "phase": "runner-socket-preflight",
+            "verdict": "preflight_passed",
+            "decoderIsolationQualified": False,
+            "reasonCodes": [],
+        },
+        "live private runner socket preflight did not pass",
+    )
+
+
 def check_runner_service(image: str, root: Path, source: Path) -> int:
     socket_root, staging_root = root / "sockets", root / "runner-staging"
     analysis_receiving_root, render_receiving_root = root / "analyze", root / "render"
@@ -542,6 +572,8 @@ def check_runner_service(image: str, root: Path, source: Path) -> int:
 
     uid = os.geteuid()
     with running_service(socket_root, staging_root, uid, probe, analyze, render):
+        check_runner_socket_preflight(socket_root, uid)
+        require(not calls and not any(staging_root.iterdir()), "socket preflight started media work")
         reply = call_runner(
             socket_root,
             "scripts/decoder/isolated-media-executor-smoke.ts",
@@ -851,6 +883,7 @@ def run_smoke(image: str, *, verify_job_lease: bool = False) -> None:
                 "renderTransportVerified": True,
                 "renderClientVerified": True,
                 "runnerServiceVerified": True,
+                "runnerSocketPreflightVerified": True,
                 "runnerExecutorVerified": True,
                 "isolatedMediaExecutorVerified": True,
                 "audioAnalysisBudgetVerified": True,
