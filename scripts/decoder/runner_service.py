@@ -10,6 +10,7 @@ from functools import partial
 from pathlib import Path
 from selectors import EVENT_READ, DefaultSelector
 from threading import Event
+from typing import Protocol
 
 from artifact_transport import serve_analysis, serve_render
 from probe_listener import probe_listener, serve_peer_once
@@ -17,10 +18,14 @@ from probe_transport import serve_probe
 
 _POLL_SECONDS = 0.1
 # Linux reserves the largest uid_t value to mean an invalid UID.
-_MAX_UID = (1 << 32) - 2
+MAX_PEER_UID = (1 << 32) - 2
 
 
-def _validate_roots(socket_root: Path, staging_root: Path) -> None:
+class _StopState(Protocol):
+    def is_set(self) -> bool: ...
+
+
+def validate_runner_roots(socket_root: Path, staging_root: Path) -> None:
     sockets = socket_root.stat(follow_symlinks=False)
     staging = staging_root.stat(follow_symlinks=False)
     if not stat.S_ISDIR(sockets.st_mode) or not stat.S_ISDIR(staging.st_mode):
@@ -42,20 +47,20 @@ def serve_runner(
     execute_probe: Callable[[Path, Callable[[], bool]], dict],
     execute_analysis: Callable[[Path, Path, Callable[[], bool]], dict],
     execute_render: Callable[[Path, Path, dict, Callable[[], bool]], dict],
-    stop: Event,
+    stop: _StopState,
     ready: Event,
 ) -> None:
     """Open all private sockets, serve one peer at a time, and drain on stop.
 
-    The caller supplies trusted roots and separate lifecycle events. The ready
-    event covers the serving scope after startup. Operation handlers keep their
+    The caller supplies trusted roots, a stop indicator, and a readiness event.
+    The ready event covers the serving scope after startup. Operation handlers keep their
     wire deadlines. Trusted callbacks receive a predicate for their peer's
     disconnect and use it to clean up decoder work. Stop drains active work.
     """
     ready.clear()
-    if type(allowed_uid) is not int or not 0 <= allowed_uid <= _MAX_UID:
+    if type(allowed_uid) is not int or not 0 <= allowed_uid <= MAX_PEER_UID:
         raise ValueError("invalid runner peer UID")
-    _validate_roots(socket_root, staging_root)
+    validate_runner_roots(socket_root, staging_root)
     if stop.is_set():
         return
 

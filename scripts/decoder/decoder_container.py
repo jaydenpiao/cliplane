@@ -50,8 +50,20 @@ class DecoderContainerError(ValueError):
 
 def docker(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["docker", *args], timeout=8, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False
+        ["docker", *args],
+        timeout=8,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
+        # As with the attached client, terminal Ctrl-C should reach only the runner.
+        start_new_session=True,
     )
+
+
+def validate_source_mount_path(path: Path) -> None:
+    if not path.is_absolute() or any(character in str(path) for character in ",'\"\r\n\0"):
+        raise DecoderContainerError("unsafe decoder source path")
 
 
 def _owned_container(target: str, token: str, image: str, *, allow_absent: bool = False) -> str | None:
@@ -171,8 +183,7 @@ def container_stream(
     """
     if not IMAGE_ID.fullmatch(image):
         raise DecoderContainerError("expected a full immutable Docker image ID")
-    if not source.is_absolute() or any(character in str(source) for character in ",'\"\r\n\0"):
-        raise DecoderContainerError("unsafe decoder source path")
+    validate_source_mount_path(source)
     if not stat.S_ISREG(source.lstat().st_mode):
         raise DecoderContainerError("decoder source must be a regular file")
 

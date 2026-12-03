@@ -100,6 +100,29 @@ The authorization check covers the probe endpoint at the time of the check.
 Decoder operations and the production workload still require verification.
 The report sets `decoderIsolationQualified: false`.
 
+## Foreground private runner
+
+Use the Linux host runner from its dedicated local account with access to the
+qualified decoder runtime. Supply the full ID of the trusted decoder image
+already present in that runtime, the two existing canonical private roots, and
+the allowed client UID. The staging root is runner-only, typically mode `0700`.
+
+```sh
+python scripts/decoder/runner_host.py \
+  --image "sha256:<64 lowercase hex>" \
+  --socket-root /run/cliplane/runner \
+  --staging-root /var/lib/cliplane/runner-staging \
+  --allowed-uid 1001
+```
+
+Use the actual image, directories and UID in place of the examples. The
+runner verifies the local image ID before opening the fixed sockets. Use the
+socket preflight to check readiness from the intended client. Send SIGTERM
+to the runner PID for a graceful stop. The runner stops dispatching and lets
+the accepted request finish within its existing deadlines before removing
+its sockets. Keep the app on native execution until the production workload
+and target runtime are qualified.
+
 ## Tools, skills and plugins
 
 Inspect the current runtime catalog; availability changes between sessions.
