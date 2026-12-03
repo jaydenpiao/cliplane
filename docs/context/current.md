@@ -53,6 +53,7 @@ target TLS verification remains open in [#28](https://github.com/jaydenpiao/clip
   An offline source profile preflight rejects candidate upload limits above
   the 64 MiB private transport ceiling. An operator socket preflight checks
   the three fixed private listeners, their permissions and connected peer UID.
+  Its optional client check confirms access to the probe handler without staging media.
   Startup still selects native decoding.
   Complete deployment wiring and qualify the actual production workload before
   selecting isolation.

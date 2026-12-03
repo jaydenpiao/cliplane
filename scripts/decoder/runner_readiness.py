@@ -6,6 +6,7 @@ import socket
 import stat
 import struct
 import sys
+import time
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -14,6 +15,9 @@ _UNIX_PATH_MAX_BYTES = 107
 _MAX_UID = (1 << 32) - 2
 _PEER_CREDENTIALS = struct.Struct("=iII")
 _CONNECT_TIMEOUT_SECONDS = 1.0
+_PROBE_TIMEOUT_SECONDS = 1.0
+_INVALID_PROBE_PAYLOAD = b'{"status":"invalid_request"}'
+_INVALID_PROBE_FRAME = len(_INVALID_PROBE_PAYLOAD).to_bytes(4, "big") + _INVALID_PROBE_PAYLOAD
 
 
 def _report(reason: str | None = None, endpoint: str | None = None) -> dict[str, object]:
@@ -43,7 +47,32 @@ def _private_socket(entry: os.stat_result, runner_uid: int) -> bool:
     )
 
 
-def _check_peer(endpoint: int, runner_uid: int) -> str | None:
+def _probe_client_authorized(connection: socket.socket) -> bool:
+    deadline = time.monotonic() + _PROBE_TIMEOUT_SECONDS
+    try:
+        connection.settimeout(_PROBE_TIMEOUT_SECONDS)
+        connection.sendall(bytes(4))  # A zero-length source declaration cannot stage media.
+        connection.shutdown(socket.SHUT_WR)
+        matched = 0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            connection.settimeout(remaining)
+            # Read only the fixed expected frame and one byte to distinguish EOF.
+            chunk = connection.recv(len(_INVALID_PROBE_FRAME) + 1 - matched)
+            if time.monotonic() >= deadline:
+                return False
+            if not chunk:
+                return matched == len(_INVALID_PROBE_FRAME)
+            if chunk != _INVALID_PROBE_FRAME[matched : matched + len(chunk)]:
+                return False
+            matched += len(chunk)
+    except OSError:
+        return False
+
+
+def _check_peer(endpoint: int, runner_uid: int, *, check_probe_client: bool) -> str | None:
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
             connection.settimeout(_CONNECT_TIMEOUT_SECONDS)
@@ -51,12 +80,18 @@ def _check_peer(endpoint: int, runner_uid: int) -> str | None:
             connection.connect(f"/proc/self/fd/{endpoint}")
             credentials = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _PEER_CREDENTIALS.size)
             _, peer_uid, _ = _PEER_CREDENTIALS.unpack(credentials)
+            if peer_uid != runner_uid:
+                return "unexpected_peer_uid"
+            if check_probe_client and not _probe_client_authorized(connection):
+                return "probe_client_authorization_unverified"
     except (OSError, struct.error):
         return "socket_unavailable"
-    return None if peer_uid == runner_uid else "unexpected_peer_uid"
+    return None
 
 
-def _check_endpoint(root: Path, parent: int, name: str, runner_uid: int) -> str | None:
+def _check_endpoint(
+    root: Path, parent: int, name: str, runner_uid: int, *, check_probe_client: bool
+) -> str | None:
     with ExitStack() as resources:
         try:
             # The regular client connects using the full path.
@@ -67,7 +102,7 @@ def _check_endpoint(root: Path, parent: int, name: str, runner_uid: int) -> str 
             checked = os.fstat(endpoint)
             if not _private_socket(checked, runner_uid):
                 return "invalid_socket_endpoint"
-            failure = _check_peer(endpoint, runner_uid)
+            failure = _check_peer(endpoint, runner_uid, check_probe_client=check_probe_client)
             if failure is not None:
                 return failure
             current = os.stat(name, dir_fd=parent, follow_symlinks=False)
@@ -78,8 +113,10 @@ def _check_endpoint(root: Path, parent: int, name: str, runner_uid: int) -> str 
     return None
 
 
-def check_runner_readiness(socket_root: str, runner_uid: int) -> dict[str, object]:
-    """Check endpoint metadata and peer UID with bounded connects that send no bytes."""
+def check_runner_readiness(
+    socket_root: str, runner_uid: int, *, check_probe_client: bool = False
+) -> dict[str, object]:
+    """Check endpoint metadata and peer UID, optionally confirming probe handler access."""
     if type(runner_uid) is not int or not 0 <= runner_uid <= _MAX_UID:
         return _report("invalid_arguments")
     if sys.platform != "linux":
@@ -95,7 +132,13 @@ def check_runner_readiness(socket_root: str, runner_uid: int) -> dict[str, objec
             if not _private_directory(checked, runner_uid):
                 return _report("invalid_socket_root")
             for name in _ENDPOINTS:
-                failure = _check_endpoint(root, parent, name, runner_uid)
+                failure = _check_endpoint(
+                    root,
+                    parent,
+                    name,
+                    runner_uid,
+                    check_probe_client=check_probe_client and name == "probe.sock",
+                )
                 if failure is not None:
                     return _report(failure, name)
             current = root.stat(follow_symlinks=False)
@@ -107,7 +150,10 @@ def check_runner_readiness(socket_root: str, runner_uid: int) -> dict[str, objec
                 return _report("invalid_socket_root")
         except (OSError, ValueError, RuntimeError):
             return _report("invalid_socket_root")
-    return _report()
+    report = _report()
+    if check_probe_client:
+        report["probeClientAuthorizationVerified"] = True
+    return report
 
 
 def _parse_uid(value: str) -> int | None:
@@ -121,15 +167,16 @@ def main(argv: list[str]) -> int:
     if argv in (["--help"], ["-h"]):
         print(
             "Usage: python scripts/decoder/runner_readiness.py --socket-root <absolute path> "
-            "--runner-uid <decimal UID>\n"
-            "Run as the intended Linux client. A passing result covers socket metadata and reachability."
+            "--runner-uid <decimal UID> [--check-probe-client]\n"
+            "Run as the intended Linux client. The optional flag verifies probe handler access without media."
         )
         return 0
     runner_uid = None
-    if len(argv) == 4 and argv[0] == "--socket-root" and argv[2] == "--runner-uid":
+    check_probe_client = len(argv) == 5 and argv[4] == "--check-probe-client"
+    if (len(argv) == 4 or check_probe_client) and argv[0] == "--socket-root" and argv[2] == "--runner-uid":
         runner_uid = _parse_uid(argv[3])
     report = (
-        check_runner_readiness(argv[1], runner_uid)
+        check_runner_readiness(argv[1], runner_uid, check_probe_client=check_probe_client)
         if runner_uid is not None
         else _report("invalid_arguments")
     )
