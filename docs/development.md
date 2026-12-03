@@ -84,13 +84,21 @@ for others are rejected. The check requires runner-owned sockets
 with mode `0660` for `probe.sock`, `analyze.sock` and `render.sock`. It rejects
 symlink paths and checks the live server UID on each bounded Unix connection.
 
-The command sends no data and closes each connection after reading its peer
+By default the command sends no data and closes each connection after reading its peer
 credentials. It exits 0 when all three endpoints pass or 2 on failure, with
 one JSON report under phase `runner-socket-preflight`. Readiness covers
 socket permissions, reachability and peer identity at the time of the check.
-The runner's allowed-client policy, decoder operations and production
-workload still require verification. The report sets
-`decoderIsolationQualified: false`.
+Append `--check-probe-client` to verify that the current local identity
+can reach the probe handler. After checking the connected server UID, the
+command sends only a zero-length source header to `probe.sock`. The fixed
+`invalid_request` response confirms the handler received the header before
+media staging or decoder dispatch. A passing report adds
+`probeClientAuthorizationVerified: true`. An absent or unexpected reply
+exits 2 with `probe_client_authorization_unverified`.
+
+The authorization check covers the probe endpoint at the time of the check.
+Decoder operations and the production workload still require verification.
+The report sets `decoderIsolationQualified: false`.
 
 ## Tools, skills and plugins
 

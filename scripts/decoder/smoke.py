@@ -504,33 +504,48 @@ def check_oversized_probe_header(endpoint: Path) -> None:
             require(response.read(len(expected) + 1) == expected, "runner accepted an oversized declaration")
 
 
-def check_runner_socket_preflight(socket_root: Path, uid: int) -> None:
+def check_runner_socket_preflight(
+    socket_root: Path, uid: int, *, probe_client_authorized: bool | None = None
+) -> None:
+    args = [
+        sys.executable,
+        "scripts/decoder/runner_readiness.py",
+        "--socket-root",
+        str(socket_root),
+        "--runner-uid",
+        str(uid),
+    ]
+    if probe_client_authorized is not None:
+        args.append("--check-probe-client")
     result = subprocess.run(
-        [
-            sys.executable,
-            "scripts/decoder/runner_readiness.py",
-            "--socket-root",
-            str(socket_root),
-            "--runner-uid",
-            str(uid),
-        ],
+        args,
         cwd=ROOT,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         timeout=10,
-        check=True,
+        check=False,
     )
+    expected: dict[str, object] = {
+        "schemaVersion": 1,
+        "phase": "runner-socket-preflight",
+        "verdict": "preflight_passed",
+        "decoderIsolationQualified": False,
+        "reasonCodes": [],
+    }
+    exit_code = 0
+    if probe_client_authorized is True:
+        expected["probeClientAuthorizationVerified"] = True
+    elif probe_client_authorized is False:
+        exit_code = 2
+        expected.update(
+            verdict="unsupported",
+            reasonCodes=["probe_client_authorization_unverified"],
+            endpoint="probe.sock",
+        )
     require(
-        json.loads(result.stdout)
-        == {
-            "schemaVersion": 1,
-            "phase": "runner-socket-preflight",
-            "verdict": "preflight_passed",
-            "decoderIsolationQualified": False,
-            "reasonCodes": [],
-        },
-        "live private runner socket preflight did not pass",
+        result.returncode == exit_code and json.loads(result.stdout) == expected,
+        "live private runner socket preflight returned unexpected results",
     )
 
 
@@ -573,6 +588,7 @@ def check_runner_service(image: str, root: Path, source: Path) -> int:
     uid = os.geteuid()
     with running_service(socket_root, staging_root, uid, probe, analyze, render):
         check_runner_socket_preflight(socket_root, uid)
+        check_runner_socket_preflight(socket_root, uid, probe_client_authorized=True)
         require(not calls and not any(staging_root.iterdir()), "socket preflight started media work")
         reply = call_runner(
             socket_root,
@@ -599,6 +615,8 @@ def check_runner_service(image: str, root: Path, source: Path) -> int:
         require(not any(staging_root.iterdir()), "source-boundary check left runner staging")
 
     with running_service(socket_root, staging_root, uid ^ 1, probe, analyze, render):
+        check_runner_socket_preflight(socket_root, uid, probe_client_authorized=False)
+        require(not any(staging_root.iterdir()), "client authorization check left runner staging")
         require(
             probe_over_service(socket_root / "probe.sock", source) == {"status": "unavailable"},
             "the client did not reject the unauthorized runner exchange",
@@ -884,6 +902,7 @@ def run_smoke(image: str, *, verify_job_lease: bool = False) -> None:
                 "renderClientVerified": True,
                 "runnerServiceVerified": True,
                 "runnerSocketPreflightVerified": True,
+                "probeClientAuthorizationVerified": True,
                 "runnerExecutorVerified": True,
                 "isolatedMediaExecutorVerified": True,
                 "audioAnalysisBudgetVerified": True,
