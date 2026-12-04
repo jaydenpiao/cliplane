@@ -550,6 +550,112 @@ def check_runner_socket_preflight(
     )
 
 
+def check_distinct_runner_client(image: str, source: Path) -> None:
+    runner_uid, socket_gid = os.geteuid(), os.getegid()
+    client_uid = 65534
+    require(runner_uid not in (0, client_uid) and socket_gid != 0, "fixture needs a distinct non-root client")
+    # Qualify only the standard Unix daemon used by this hosted job.
+    expected_host = "unix:///var/run/docker.sock"
+    context = docker("context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
+    require(
+        context.returncode == 0
+        and context.stdout.strip() == expected_host
+        and os.environ.get("DOCKER_HOST", expected_host) in ("", expected_host),
+        "client identity fixture requires the standard local Docker socket",
+    )
+    docker_socket = Path("/var/run/docker.sock").resolve(strict=True)
+    require(docker_socket.is_socket(), "host Docker socket is absent")
+    digest = hash_file(source)
+    executor = DecoderExecutor(image)
+    calls: list[str] = []
+
+    def probe(staged: Path, cancelled: Callable[[], bool]) -> dict:
+        calls.append(hash_file(staged))
+        return executor.probe(staged, cancelled=cancelled)
+
+    def unexpected_operation(*_args: object) -> dict:
+        raise SmokeError("unexpected client identity fixture operation")
+
+    with tempfile.TemporaryDirectory(prefix="cliplane-uid-", dir="/tmp") as temporary:
+        root = Path(temporary).resolve()
+        root.chmod(0o710)
+        socket_root, staging_root = root / "sockets", root / "staging"
+        socket_root.mkdir(mode=0o700)
+        socket_root.chmod(0o2710)
+        staging_root.mkdir(mode=0o700)
+        fixture_source = root / "source.mp4"
+        shutil.copyfile(source, fixture_source)
+        fixture_source.chmod(0o440)
+        for name in ("runner_identity_client.py", "probe_transport.py"):
+            helper = root / name
+            shutil.copyfile(ROOT / "scripts/decoder" / name, helper)
+            helper.chmod(0o440)
+
+        with running_service(
+            socket_root, staging_root, client_uid, probe, unexpected_operation, unexpected_operation
+        ):
+            # The runner identity has filesystem access, but cannot pass its own peer UID gate.
+            check_runner_socket_preflight(socket_root, runner_uid)
+            check_runner_socket_preflight(socket_root, runner_uid, probe_client_authorized=False)
+            require(not calls and not any(staging_root.iterdir()), "refused UID dispatched media work")
+
+            result = subprocess.run(
+                [
+                    "/usr/bin/sudo",
+                    "-n",
+                    "--",
+                    "/usr/bin/setpriv",
+                    f"--reuid={client_uid}",
+                    f"--regid={socket_gid}",
+                    "--clear-groups",
+                    "--no-new-privs",
+                    "--inh-caps=-all",
+                    "--ambient-caps=-all",
+                    "--bounding-set=-all",
+                    "--",
+                    "/usr/bin/env",
+                    "-i",
+                    str(Path(sys.executable).resolve(strict=True)),
+                    "-E",
+                    "-S",
+                    "-B",
+                    str(root / "runner_identity_client.py"),
+                    str(client_uid),
+                    str(socket_gid),
+                    str(runner_uid),
+                    str(socket_root / "probe.sock"),
+                    str(staging_root),
+                    str(docker_socket),
+                    str(fixture_source),
+                ],
+                cwd=root,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=125,
+                check=False,
+            )
+            require(result.returncode == 0, "restricted client identity probe failed")
+            require(0 < len(result.stdout) <= MAX_RESPONSE_BYTES, "invalid restricted client receipt")
+            reply = decode_object(result.stdout)
+            require(
+                reply.keys() == {"metadata", "uid", "dockerSocketDenied"}
+                and reply["uid"] == client_uid
+                and reply["dockerSocketDenied"] is True,
+                "restricted client identity receipt did not prove socket denial",
+            )
+            metadata = reply["metadata"]
+            require(
+                (metadata["width"], metadata["height"], metadata["durationMs"], metadata["hasAudio"])
+                == (1280, 720, 24000, True)
+                and metadata["codec"] == "h264",
+                "restricted client returned unexpected probe metadata",
+            )
+            require(calls == [digest], "private runner did not dispatch exactly the admitted probe")
+        require(hash_file(fixture_source) == digest, "restricted client fixture source changed")
+    require(hash_file(source) == digest, "restricted client check changed its source")
+
+
 def wait_for_runner_fixture(
     process: subprocess.Popen[bytes], condition: Callable[[], bool], failure: str
 ) -> None:
@@ -935,7 +1041,7 @@ def check_post_intake_cancellation(
     return render_workload
 
 
-def run_smoke(image: str, *, verify_job_lease: bool = False) -> None:
+def run_smoke(image: str, *, verify_job_lease: bool = False, verify_distinct_client: bool = False) -> None:
     require(IMAGE_ID.fullmatch(image) is not None, "expected a full immutable Docker image ID")
     if verify_job_lease:
         require(bool(os.environ.get("TEST_DATABASE_URL")), "job lease smoke requires a disposable database")
@@ -964,6 +1070,8 @@ def run_smoke(image: str, *, verify_job_lease: bool = False) -> None:
         check_cancellation(image, source)
         analyze_artifacts = check_runner_service(image, root, source)
         check_runner_host(image, root, source)
+        if verify_distinct_client:
+            check_distinct_runner_client(image, source)
         proxy_workload = check_proxy_workload(image, root, source)
         render_workload = check_post_intake_cancellation(
             image, root, source, verify_job_lease=verify_job_lease
@@ -992,6 +1100,7 @@ def run_smoke(image: str, *, verify_job_lease: bool = False) -> None:
                 "renderClientVerified": True,
                 "runnerServiceVerified": True,
                 "runnerHostDrainVerified": True,
+                "runnerDistinctClientIdentityVerified": verify_distinct_client,
                 "runnerSocketPreflightVerified": True,
                 "probeClientAuthorizationVerified": True,
                 "runnerExecutorVerified": True,
@@ -1013,9 +1122,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", required=True, help="trusted, built decoder image SHA-256 ID")
     parser.add_argument("--job-lease", action="store_true", help="verify JobRunner with TEST_DATABASE_URL")
+    parser.add_argument(
+        "--distinct-client", action="store_true", help="verify a restricted hosted client UID"
+    )
     args = parser.parse_args()
     try:
-        run_smoke(args.image, verify_job_lease=args.job_lease)
+        run_smoke(args.image, verify_job_lease=args.job_lease, verify_distinct_client=args.distinct_client)
     except SmokeError as error:
         print(f"Decoder smoke failed: {error}", file=sys.stderr)
         return 1

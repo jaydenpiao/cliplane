@@ -123,6 +123,14 @@ the accepted request finish within its existing deadlines before removing
 its sockets. Keep the app on native execution until the production workload
 and target runtime are qualified.
 
+The hosted container job opts in to the separate-client fixture with
+`--distinct-client`. The fixture invokes the client with a nonroot UID, the
+private socket group's GID, no supplemental groups or capabilities, and
+no-new-privileges. It verifies a real probe, denied runner-only staging and
+Docker socket access, and refusal of the runner UID as a client. This covers
+the hosted local Unix socket configuration. Production qualification still
+requires the actual deployment profile.
+
 ## Tools, skills and plugins
 
 Inspect the current runtime catalog; availability changes between sessions.
