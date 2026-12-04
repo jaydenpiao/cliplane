@@ -68,6 +68,15 @@ covers the candidate byte limit. Controller checks, workload sizing, and
 deployment qualification still apply, and the report sets
 `decoderIsolationQualified: false`.
 
+The hosted decoder smoke's `--upload-admission` mode verifies the candidate
+64 MiB limit through the authenticated HTTP upload route with the isolated probe
+executor. It uses the existing synthetic MP4 padding fixtures, a loopback test
+API and a disposable schema in `TEST_DATABASE_URL`. An exact-limit file produces
+one queued source with its original bytes and probed metadata. One extra byte
+returns HTTP 413 before private dispatch, with no additional rows or staged file.
+The smoke covers API admission. Startup continues to select native, and the
+target ingress, runtime and workload still require qualification.
+
 ## Private runner socket preflight
 
 Run this Linux check as the intended local client, in the same UID namespace
