@@ -118,6 +118,7 @@ def _run_probe(endpoint: Path, source: Path, runner_uid: int) -> dict[str, objec
 
 
 def main(argv: list[str]) -> int:
+    phase = "arguments"
     try:
         _require(sys.platform == "linux" and len(argv) == 7, "invalid client fixture arguments")
         uid, gid, runner_uid = (int(value) for value in argv[:3])
@@ -125,15 +126,19 @@ def main(argv: list[str]) -> int:
         _require(
             all(path.is_absolute() for path in (probe, staging, docker, source)), "expected absolute paths"
         )
+        phase = "identity"
         _check_identity(uid, gid, runner_uid)
+        phase = "filesystem"
         _check_filesystem(probe, staging, source, runner_uid, gid)
+        phase = "docker"
         _check_docker_socket_denied(docker)
+        phase = "probe"
         metadata = _run_probe(probe, source, runner_uid)
     except _CheckFailed as error:
-        print(f"Client fixture failed: {error}.", file=sys.stderr)
+        print(f"Client fixture failed in {phase}: {error}.", file=sys.stderr)
         return 2
     except (OSError, ValueError, KeyError, OverflowError, struct.error):
-        print("Client fixture failed during a system or protocol check.", file=sys.stderr)
+        print(f"Client fixture failed in {phase}: system or protocol check failed.", file=sys.stderr)
         return 2
     print(json.dumps({"metadata": metadata, "uid": uid, "dockerSocketDenied": True}))
     return 0

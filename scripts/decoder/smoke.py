@@ -615,7 +615,7 @@ def check_distinct_runner_client(image: str, source: Path) -> None:
                     "--",
                     "/usr/bin/env",
                     "-i",
-                    str(Path(sys.executable).resolve(strict=True)),
+                    "/usr/bin/python3",  # The distro interpreter works without a loader environment.
                     "-E",
                     "-S",
                     "-B",
@@ -630,12 +630,24 @@ def check_distinct_runner_client(image: str, source: Path) -> None:
                 ],
                 cwd=root,
                 stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
+                capture_output=True,
                 timeout=125,
                 check=False,
             )
-            require(result.returncode == 0, "restricted client identity probe failed")
+            if result.returncode != 0:
+                detail = re.search(
+                    rb"^Client fixture failed in (arguments|identity|filesystem|docker|probe): "
+                    rb"[a-zA-Z ]{1,100}[.]$",
+                    result.stderr.replace(b"\r", b""),
+                    re.MULTILINE,
+                )
+                if detail:
+                    raise SmokeError(detail[0].decode("ascii").rstrip())
+                if b"error while loading shared libraries" in result.stderr:
+                    raise SmokeError("restricted client Python shared libraries unavailable")
+                if b"setpriv:" in result.stderr:
+                    raise SmokeError("setpriv could not launch the restricted client")
+                raise SmokeError("restricted client launch failed without a fixture diagnostic")
             require(0 < len(result.stdout) <= MAX_RESPONSE_BYTES, "invalid restricted client receipt")
             reply = decode_object(result.stdout)
             require(
