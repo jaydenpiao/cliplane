@@ -622,7 +622,8 @@ def check_distinct_runner_client(image: str, source: Path) -> None:
         staging_root.mkdir(mode=0o700)
         client_root = root / "client"
         client_root.mkdir(mode=0o700)
-        client_root.chmod(0o710)
+        # Python needs to list the code directory to discover the sibling helper.
+        client_root.chmod(0o750)
         fixture_source = client_root / "source.mp4"
         shutil.copyfile(source, fixture_source)
         fixture_source.chmod(0o440)
