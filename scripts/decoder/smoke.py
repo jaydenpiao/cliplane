@@ -792,7 +792,7 @@ def check_runner_host(image: str, root: Path, source: Path) -> None:
     require(hash_file(source) == digest, "foreground runner changed its source")
 
 
-def check_runner_service(image: str, root: Path, source: Path) -> int:
+def check_runner_service(image: str, root: Path, source: Path, *, verify_upload_admission: bool) -> int:
     socket_root, staging_root = root / "sockets", root / "runner-staging"
     analysis_receiving_root, render_receiving_root = root / "analyze", root / "render"
     for directory in (socket_root, staging_root, analysis_receiving_root, render_receiving_root):
@@ -846,10 +846,32 @@ def check_runner_service(image: str, root: Path, source: Path) -> int:
             ],
         )
         endpoint = socket_root / "probe.sock"
-        require(
-            probe_over_service(endpoint, source_limit) == {"status": "ok", "metadata": reply["metadata"]},
-            "source at the transport limit did not preserve probe metadata",
-        )
+        if verify_upload_admission:
+            upload_store = root / "upload-store"
+            upload_store.mkdir(mode=0o700)
+            try:
+                admission = call_runner(
+                    socket_root,
+                    "scripts/decoder/isolated-upload-admission-smoke.ts",
+                    [str(source_limit), str(source_over_limit), str(upload_store)],
+                )
+            except subprocess.SubprocessError as error:
+                raise SmokeError("authenticated upload admission fixture failed") from error
+            require(
+                admission
+                == {
+                    "status": "passed",
+                    "metadata": reply["metadata"],
+                    "acceptedBytes": MAX_SOURCE_BYTES,
+                    "rejectedBytes": MAX_SOURCE_BYTES + 1,
+                },
+                "upload admission did not preserve source-boundary probe metadata",
+            )
+        else:
+            require(
+                probe_over_service(endpoint, source_limit) == {"status": "ok", "metadata": reply["metadata"]},
+                "source at the transport limit did not preserve probe metadata",
+            )
         require(
             probe_over_service(endpoint, source_over_limit) == {"status": "unavailable"},
             "client accepted an oversized source",
@@ -1089,10 +1111,18 @@ def check_post_intake_cancellation(
     return render_workload
 
 
-def run_smoke(image: str, *, verify_job_lease: bool = False, verify_distinct_client: bool = False) -> None:
+def run_smoke(
+    image: str,
+    *,
+    verify_job_lease: bool = False,
+    verify_distinct_client: bool = False,
+    verify_upload_admission: bool = False,
+) -> None:
     require(IMAGE_ID.fullmatch(image) is not None, "expected a full immutable Docker image ID")
     if verify_job_lease:
         require(bool(os.environ.get("TEST_DATABASE_URL")), "job lease smoke requires a disposable database")
+    if verify_upload_admission:
+        require(bool(os.environ.get("TEST_DATABASE_URL")), "upload admission requires a disposable database")
     subprocess.run(
         ["npm", "run", "--silent", "decoder:preflight", "--", "--image", image],
         cwd=ROOT,
@@ -1116,7 +1146,9 @@ def run_smoke(image: str, *, verify_job_lease: bool = False, verify_distinct_cli
         check_boundaries(image, source, initial_hash)
         check_resources(image, source)
         check_cancellation(image, source)
-        analyze_artifacts = check_runner_service(image, root, source)
+        analyze_artifacts = check_runner_service(
+            image, root, source, verify_upload_admission=verify_upload_admission
+        )
         check_runner_host(image, root, source)
         if verify_distinct_client:
             check_distinct_runner_client(image, source)
@@ -1142,6 +1174,7 @@ def run_smoke(image: str, *, verify_job_lease: bool = False, verify_distinct_cli
                     "rejectedBytes": MAX_SOURCE_BYTES + 1,
                     "oversizedHeaderStatus": "invalid_request",
                 },
+                "isolatedUploadAdmissionVerified": verify_upload_admission,
                 "analysisTransportVerified": True,
                 "analysisClientVerified": True,
                 "renderTransportVerified": True,
@@ -1173,9 +1206,19 @@ def main() -> int:
     parser.add_argument(
         "--distinct-client", action="store_true", help="verify a restricted hosted client UID"
     )
+    parser.add_argument(
+        "--upload-admission",
+        action="store_true",
+        help="verify authenticated API uploads with TEST_DATABASE_URL",
+    )
     args = parser.parse_args()
     try:
-        run_smoke(args.image, verify_job_lease=args.job_lease, verify_distinct_client=args.distinct_client)
+        run_smoke(
+            args.image,
+            verify_job_lease=args.job_lease,
+            verify_distinct_client=args.distinct_client,
+            verify_upload_admission=args.upload_admission,
+        )
     except SmokeError as error:
         print(f"Decoder smoke failed: {error}", file=sys.stderr)
         return 1

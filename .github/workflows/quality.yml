@@ -124,7 +124,7 @@ jobs:
         run: |
           set -euo pipefail
           decoder_image_id="$(docker image inspect --format '{{.Id}}' cliplane-decoder:ci)"
-          python3 -B scripts/decoder/smoke.py --image "$decoder_image_id" --job-lease --distinct-client
+          python3 -B scripts/decoder/smoke.py --image "$decoder_image_id" --job-lease --distinct-client --upload-admission
       - name: Install managed Chromium for production smoke
         timeout-minutes: 6
         run: npx playwright install --with-deps chromium
