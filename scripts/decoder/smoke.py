@@ -28,7 +28,16 @@ from resource_probe import RESOURCE_CHECKS
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "workers/media"))
 from artifact_protocol import CHUNK_BYTES, MAX_ARTIFACT_BYTES, MAX_BUNDLE_BYTES, decode_object, read_bundle
-from decoder_container import IMAGE_ID, DecoderCancelled, container_stream, docker
+from decoder_container import (
+    _CONTAINER_ID,
+    _OWNER_LABEL,
+    IMAGE_ID,
+    DecoderCancelled,
+    _owned_container,
+    _remove_owned_container,
+    container_stream,
+    docker,
+)
 from runner_executor import ANALYSIS_REQUEST, DecoderExecutor
 from runner_readiness import check_runner_readiness
 from runner_service import serve_runner
@@ -550,6 +559,34 @@ def check_runner_socket_preflight(
     )
 
 
+def run_owned_identity_client(image: str, args: list[str]) -> subprocess.CompletedProcess[bytes]:
+    token = uuid.uuid4().hex
+    name = f"cliplane-decoder-client-{token}"
+    container_id = None
+    try:
+        created = docker("container", "create", "--name", name, "--label", f"{_OWNER_LABEL}={token}", *args)
+        candidate = created.stdout.strip()
+        require(
+            created.returncode == 0 and _CONTAINER_ID.fullmatch(candidate) is not None,
+            "restricted client container create failed",
+        )
+        container_id = _owned_container(candidate, token, image)
+        if container_id is None:
+            raise SmokeError("restricted client container identity unavailable")
+        return subprocess.run(
+            ["docker", "container", "start", "--attach", container_id],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=125,
+            check=False,
+            start_new_session=True,
+        )
+    finally:
+        target = container_id or _owned_container(name, token, image, allow_absent=True)
+        if target is not None:
+            _remove_owned_container(target, token, image)
+
+
 def check_distinct_runner_client(image: str, source: Path) -> None:
     runner_uid, socket_gid = os.geteuid(), os.getegid()
     client_uid = 65534
@@ -583,11 +620,14 @@ def check_distinct_runner_client(image: str, source: Path) -> None:
         socket_root.mkdir(mode=0o700)
         socket_root.chmod(0o2710)
         staging_root.mkdir(mode=0o700)
-        fixture_source = root / "source.mp4"
+        client_root = root / "client"
+        client_root.mkdir(mode=0o700)
+        client_root.chmod(0o710)
+        fixture_source = client_root / "source.mp4"
         shutil.copyfile(source, fixture_source)
         fixture_source.chmod(0o440)
         for name in ("runner_identity_client.py", "probe_transport.py"):
-            helper = root / name
+            helper = client_root / name
             shutil.copyfile(ROOT / "scripts/decoder" / name, helper)
             helper.chmod(0o440)
 
@@ -599,40 +639,39 @@ def check_distinct_runner_client(image: str, source: Path) -> None:
             check_runner_socket_preflight(socket_root, runner_uid, probe_client_authorized=False)
             require(not calls and not any(staging_root.iterdir()), "refused UID dispatched media work")
 
-            result = subprocess.run(
+            result = run_owned_identity_client(
+                image,
                 [
-                    "/usr/bin/sudo",
-                    "-n",
-                    "--",
-                    "/usr/bin/setpriv",
-                    f"--reuid={client_uid}",
-                    f"--regid={socket_gid}",
-                    "--clear-groups",
-                    "--no-new-privs",
-                    "--inh-caps=-all",
-                    "--ambient-caps=-all",
-                    "--bounding-set=-all",
-                    "--",
+                    "--pull=never",
+                    "--network=none",
+                    "--ipc=none",
+                    "--read-only",
+                    "--cap-drop=ALL",
+                    "--security-opt=no-new-privileges",
+                    "--memory=64m",
+                    "--pids-limit=16",
+                    f"--user={client_uid}:{socket_gid}",
+                    "--mount",
+                    f"type=bind,src={client_root},dst=/fixture,readonly",
+                    "--mount",
+                    f"type=bind,src={socket_root},dst=/sockets,readonly",
+                    "--entrypoint",
                     "/usr/bin/env",
+                    image,
                     "-i",
-                    "/usr/bin/python3",  # The distro interpreter works without a loader environment.
+                    "/usr/bin/python3",
                     "-E",
                     "-S",
                     "-B",
-                    str(root / "runner_identity_client.py"),
+                    "/fixture/runner_identity_client.py",
                     str(client_uid),
                     str(socket_gid),
                     str(runner_uid),
-                    str(socket_root / "probe.sock"),
+                    "/sockets/probe.sock",
                     str(staging_root),
                     str(docker_socket),
-                    str(fixture_source),
+                    "/fixture/source.mp4",
                 ],
-                cwd=root,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=125,
-                check=False,
             )
             if result.returncode != 0:
                 detail = re.search(
@@ -643,18 +682,14 @@ def check_distinct_runner_client(image: str, source: Path) -> None:
                 )
                 if detail:
                     raise SmokeError(detail[0].decode("ascii").rstrip())
-                if b"error while loading shared libraries" in result.stderr:
-                    raise SmokeError("restricted client Python shared libraries unavailable")
-                if b"setpriv:" in result.stderr:
-                    raise SmokeError("setpriv could not launch the restricted client")
-                raise SmokeError("restricted client launch failed without a fixture diagnostic")
+                raise SmokeError("restricted client container exited without a fixture diagnostic")
             require(0 < len(result.stdout) <= MAX_RESPONSE_BYTES, "invalid restricted client receipt")
             reply = decode_object(result.stdout)
             require(
-                reply.keys() == {"metadata", "uid", "dockerSocketDenied"}
+                reply.keys() == {"metadata", "uid", "dockerSocketsAbsent"}
                 and reply["uid"] == client_uid
-                and reply["dockerSocketDenied"] is True,
-                "restricted client identity receipt did not prove socket denial",
+                and reply["dockerSocketsAbsent"] is True,
+                "restricted client identity receipt did not verify socket isolation",
             )
             metadata = reply["metadata"]
             require(

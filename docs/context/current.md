@@ -56,7 +56,7 @@ target TLS verification remains open in [#28](https://github.com/jaydenpiao/clip
   Its optional client check confirms access to the probe handler without staging media.
   The foreground host command composes the fixed private runner and drains an accepted probe on SIGTERM.
   Hosted smoke verifies a separate restricted client UID can probe through the private socket
-  while its connection to the tested Docker socket is denied.
+  with no Docker socket or runner staging mount in its container.
   Startup still selects native decoding.
   Complete deployment wiring and qualify the actual production workload before
   selecting isolation.

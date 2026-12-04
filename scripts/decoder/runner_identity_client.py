@@ -1,6 +1,5 @@
 """Check the isolated client identity in the hosted private runner fixture."""
 
-import errno
 import json
 import os
 import socket
@@ -31,7 +30,7 @@ def _check_identity(uid: int, gid: int, runner_uid: int) -> None:
         "invalid distinct client identity",
     )
     _require(os.getresuid() == (uid, uid, uid), "unexpected client UID")
-    _require(os.getresgid() == (gid, gid, gid) and not os.getgroups(), "unexpected client groups")
+    _require(os.getresgid() == (gid, gid, gid) and set(os.getgroups()) <= {gid}, "unexpected client groups")
     status = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines())
     capabilities = ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb")
     _require(
@@ -41,13 +40,8 @@ def _check_identity(uid: int, gid: int, runner_uid: int) -> None:
 
 
 def _check_filesystem(probe: Path, staging: Path, source: Path, runner_uid: int, gid: int) -> None:
-    staged = staging.lstat()
+    _check_absent(staging, "runner staging is visible in the client")
     endpoint = probe.lstat()
-    _require(stat.S_ISDIR(staged.st_mode) and staged.st_uid == runner_uid, "unexpected staging root")
-    _require(
-        not os.access(staging, os.W_OK) and not os.access(staging, os.X_OK),
-        "client can access runner staging",
-    )
     _require(
         probe.name == "probe.sock"
         and stat.S_ISSOCK(endpoint.st_mode)
@@ -61,17 +55,17 @@ def _check_filesystem(probe: Path, staging: Path, source: Path, runner_uid: int,
     )
 
 
-def _check_docker_socket_denied(path: Path) -> None:
-    _require(stat.S_ISSOCK(path.lstat().st_mode), "expected an existing Docker socket")
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-        client.settimeout(2)
-        try:
-            # Check access without submitting any Docker request.
-            client.connect(str(path))
-        except OSError as error:
-            _require(error.errno in (errno.EACCES, errno.EPERM), "Docker socket denial was not verified")
-            return
-    raise _CheckFailed("client connected to the Docker socket")
+def _check_absent(path: Path, message: str) -> None:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return
+    raise _CheckFailed(message)
+
+
+def _check_docker_sockets_absent(daemon_socket: Path) -> None:
+    for path in (daemon_socket, Path("/run/docker.sock"), Path("/var/run/docker.sock")):
+        _check_absent(path, "Docker socket path is visible in the client")
 
 
 def _run_probe(endpoint: Path, source: Path, runner_uid: int) -> dict[str, object]:
@@ -131,7 +125,7 @@ def main(argv: list[str]) -> int:
         phase = "filesystem"
         _check_filesystem(probe, staging, source, runner_uid, gid)
         phase = "docker"
-        _check_docker_socket_denied(docker)
+        _check_docker_sockets_absent(docker)
         phase = "probe"
         metadata = _run_probe(probe, source, runner_uid)
     except _CheckFailed as error:
@@ -140,7 +134,7 @@ def main(argv: list[str]) -> int:
     except (OSError, ValueError, KeyError, OverflowError, struct.error):
         print(f"Client fixture failed in {phase}: system or protocol check failed.", file=sys.stderr)
         return 2
-    print(json.dumps({"metadata": metadata, "uid": uid, "dockerSocketDenied": True}))
+    print(json.dumps({"metadata": metadata, "uid": uid, "dockerSocketsAbsent": True}))
     return 0
 
 
