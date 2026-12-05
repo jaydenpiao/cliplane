@@ -1,9 +1,10 @@
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { setTimeout as delay } from "node:timers/promises";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Config } from "../apps/api/src/config";
 import { expireSources, JobRunner } from "../apps/api/src/jobs";
 import { type MediaExecutor, type MediaRequest, media } from "../apps/api/src/media";
@@ -613,5 +614,155 @@ describe("authenticated authorized clipping", () => {
         )
       )[0].n,
     ).toBe(1);
+  });
+});
+
+describe("upload commit recovery", () => {
+  let cookie: string;
+  let workspaceId: string;
+
+  beforeEach(async () => {
+    const registration = await app.inject({
+      method: "POST",
+      url: "/api/auth/register",
+      payload: {
+        email: `upload-${randomUUID()}@example.test`,
+        password: "a-good-test-password",
+        name: "Upload recovery creator",
+        workspace: "Upload recovery studio",
+      },
+    });
+    expect(registration.statusCode).toBe(201);
+    cookie = String(registration.headers["set-cookie"]).split(";")[0];
+    const identity = await app.inject({ url: "/api/me", headers: { cookie } });
+    expect(identity.statusCode).toBe(200);
+    ({ workspaceId } = identity.json<{ workspaceId: string }>());
+  });
+
+  async function upload() {
+    const body = multipart(metadata, video);
+    return app.inject({
+      method: "POST",
+      url: "/api/sources",
+      ...body,
+      headers: { ...body.headers, cookie },
+    });
+  }
+
+  async function uploadCounts() {
+    return (
+      await db.query(
+        `SELECT
+          (SELECT count(*)::int FROM source_assets WHERE workspace_id=$1) AS sources,
+          (SELECT count(*)::int FROM rights_attestations WHERE workspace_id=$1) AS attestations,
+          (SELECT count(*)::int FROM processing_jobs WHERE workspace_id=$1) AS jobs,
+          (SELECT count(*)::int FROM audit_events WHERE workspace_id=$1 AND kind='source.uploaded') AS uploads`,
+        [workspaceId],
+      )
+    )[0];
+  }
+
+  async function expectCommittedUpload(id: string) {
+    const key = `${workspaceId}/${id}/original/master.bin`;
+    expect(
+      await db.query(
+        "SELECT storage_key,checksum,byte_size::int FROM source_assets WHERE workspace_id=$1 AND id=$2",
+        [workspaceId, id],
+      ),
+    ).toEqual([
+      {
+        storage_key: key,
+        checksum: createHash("sha256").update(video).digest("hex"),
+        byte_size: video.length,
+      },
+    ]);
+    expect(await uploadCounts()).toEqual({ sources: 1, attestations: 1, jobs: 1, uploads: 1 });
+    expect(await readFile(app.store.resolve(key))).toEqual(video);
+  }
+
+  it("preserves the committed master when the upload loses its COMMIT acknowledgement", async () => {
+    const transaction = db.transaction.bind(db);
+    const fault = vi.spyOn(db, "transaction").mockImplementationOnce(async (fn, signal) => {
+      await transaction(fn, signal);
+      throw new Error("private lost COMMIT acknowledgement");
+    });
+    try {
+      const response = await upload();
+      expect(response.statusCode).toBe(201);
+      await expectCommittedUpload(response.json<{ id: string }>().id);
+    } finally {
+      fault.mockRestore();
+    }
+  });
+
+  it("cleans up the original when a deferred constraint rolls back COMMIT", async () => {
+    await db.query(
+      `CREATE FUNCTION reject_upload_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'private deferred upload error'; RETURN NEW; END $$`,
+    );
+    try {
+      await db.query(
+        `CREATE CONSTRAINT TRIGGER reject_upload_commit AFTER INSERT ON source_assets
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_upload_commit()`,
+      );
+      const response = await upload();
+      expect(response.statusCode).toBe(500);
+      expect(response.json()).toEqual({ error: "The request could not be completed. Please retry." });
+      expect(await uploadCounts()).toEqual({ sources: 0, attestations: 0, jobs: 0, uploads: 0 });
+      expect(await readdir(app.store.resolve(workspaceId))).toEqual([]);
+    } finally {
+      await db.query("DROP TRIGGER IF EXISTS reject_upload_commit ON source_assets");
+      await db.query("DROP FUNCTION reject_upload_commit()");
+    }
+  });
+
+  it("keeps the original while PostgreSQL may still commit the upload", async () => {
+    const transaction = db.transaction.bind(db);
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let uploadId: string | undefined;
+    let pendingTransaction: Promise<unknown> | undefined;
+    const fault = vi.spyOn(db, "transaction").mockImplementationOnce(async (fn, signal) => {
+      let wroteUpload!: () => void;
+      const writesFinished = new Promise<void>((resolve) => {
+        wroteUpload = resolve;
+      });
+      pendingTransaction = transaction(async (client) => {
+        await fn(client);
+        const result = await client.query<{ id: string }>(
+          "SELECT id FROM source_assets WHERE workspace_id=$1",
+          [workspaceId],
+        );
+        uploadId = result.rows[0]?.id;
+        wroteUpload();
+        await hold;
+      }, signal);
+      await Promise.race([writesFinished, pendingTransaction]);
+      throw new Error("private upload transaction outcome");
+    });
+    const deadline = new AbortController();
+    const request = upload();
+    try {
+      const response = await Promise.race([request, delay(3000, null, { signal: deadline.signal })]);
+      expect(response?.statusCode).toBe(500);
+      expect(response?.json()).toEqual({ error: "The request could not be completed. Please retry." });
+      expect(await uploadCounts()).toEqual({ sources: 0, attestations: 0, jobs: 0, uploads: 0 });
+      expect(uploadId).toBeDefined();
+      expect(await readFile(app.store.resolve(`${workspaceId}/${uploadId}/original/master.bin`))).toEqual(
+        video,
+      );
+    } finally {
+      deadline.abort();
+      release();
+      try {
+        await pendingTransaction;
+        await request;
+      } finally {
+        fault.mockRestore();
+      }
+    }
+    if (!uploadId) throw new Error("Expected a committed upload");
+    await expectCommittedUpload(uploadId);
   });
 });

@@ -65,7 +65,9 @@ target TLS verification remains open in [#28](https://github.com/jaydenpiao/clip
   Complete deployment wiring and qualify the actual production workload before
   selecting isolation.
 - Add [durable resumable ingest #3](https://github.com/jaydenpiao/cliplane/issues/3) and
-  separate job execution for managed hosting. Complete [account lifecycle #8](https://github.com/jaydenpiao/cliplane/issues/8)
+  separate job execution for managed hosting. The existing upload route
+  reconciles a lost commit acknowledgement against the exact source before
+  removing its master. Complete [account lifecycle #8](https://github.com/jaydenpiao/cliplane/issues/8)
   and [restore and rollback drills #19](https://github.com/jaydenpiao/cliplane/issues/19).
 - Verify the private target end to end, including trusted HTTPS, the actual browser workflow
   and persistence on recreation. [#27](https://github.com/jaydenpiao/cliplane/issues/27)

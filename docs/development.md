@@ -37,6 +37,20 @@ high-severity audit gate; [review scope](research/test-toolchain-security.md) an
 [upstream replacement #48](https://github.com/jaydenpiao/cliplane/issues/48) record
 compatibility and supply-chain limits. Separate bundled copies are outside that pin.
 
+## Upload commit recovery
+
+The upload transaction writes the source, rights attestation, analysis job and
+audit record together. If its acknowledgement is lost after the writes, the
+API takes the same source-specific PostgreSQL transaction lock without waiting.
+Once the original transaction has ended, a fresh read checks the workspace,
+source, master key, byte count and checksum. An exact match returns the normal
+HTTP 201 response. A missing row after acquiring the lock allows normal cleanup.
+
+If the lock is busy, the read fails, or the metadata differs, the API returns
+the existing sanitized error and retains the master. This preserves the file
+while the database outcome is uncertain. Resumable transfer and a durable
+reconciliation workflow remain part of issue #3.
+
 ## Decoder controller preflight
 
 Run `npm run --silent decoder:preflight -- --image sha256:<64 lowercase hex>` with a

@@ -9,6 +9,32 @@ import { httpError, sendObject, sourceFor } from "../context";
 import { audit } from "../jobs";
 import { checksum, mediaMetadataSchema, UnsupportedMediaError } from "../media";
 
+async function reconcileUpload(
+  db: App["db"],
+  scope: [workspaceId: string, sourceId: string],
+  key: string,
+  digest: string,
+  bytes: number,
+): Promise<"committed" | "rolled-back" | "unknown"> {
+  return db.transaction(async (client) => {
+    await client.query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+    const lock = await client.query<{ locked: boolean }>(
+      "SELECT pg_try_advisory_xact_lock(hashtext($1), hashtext($2)) AS locked",
+      scope,
+    );
+    if (!lock.rows[0]?.locked) return "unknown";
+
+    // Read a fresh snapshot after the original transaction has released its lock.
+    const { rows } = await client.query<{ matches: boolean }>(
+      `SELECT storage_key=$3 AND checksum=$4 AND byte_size=$5 AS matches
+       FROM source_assets WHERE workspace_id=$1 AND id=$2`,
+      [...scope, key, digest, bytes],
+    );
+    if (!rows.length) return "rolled-back";
+    return rows[0].matches ? "committed" : "unknown";
+  });
+}
+
 export function sourceRoutes(app: App): void {
   app.get("/api/sources", async (req) =>
     app.db.query(
@@ -25,8 +51,9 @@ export function sourceRoutes(app: App): void {
   app.post("/api/sources", async (req, reply) => {
     const { workspaceId, userId } = req.identity;
     const id = randomUUID();
+    const scope: [string, string] = [workspaceId, id];
     const key = `${workspaceId}/${id}/original/master.bin`;
-    let completed = false;
+    let keepMaster = false;
     let fileFound = false;
     let rawMetadata: unknown;
     let bytes = 0;
@@ -75,7 +102,8 @@ export function sourceRoutes(app: App): void {
         thirdParty: false,
         evidence: metadata.authorizationBasis,
       };
-      await app.db.transaction(async (client) => {
+      const writeUpload = app.db.transaction(async (client) => {
+        await client.query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))", scope);
         const creator = (
           await client.query(
             "INSERT INTO creator_identities(id,workspace_id,name) VALUES($1,$2,$3) ON CONFLICT(workspace_id,name) DO UPDATE SET name=excluded.name RETURNING id",
@@ -114,11 +142,20 @@ export function sourceRoutes(app: App): void {
           "INSERT INTO audit_events(id,workspace_id,user_id,kind,entity_id,data) VALUES($1,$2,$3,'source.uploaded',$4,$5)",
           [randomUUID(), workspaceId, userId, id, { bytes, platform: metadata.platform }],
         );
+        // A COMMIT error after this point may be a lost acknowledgement.
+        keepMaster = true;
       });
-      completed = true;
+      try {
+        await writeUpload;
+      } catch (error) {
+        if (!keepMaster) throw error;
+        const outcome = await reconcileUpload(app.db, scope, key, digest, bytes).catch(() => undefined);
+        if (outcome === "rolled-back") keepMaster = false;
+        if (outcome !== "committed") throw error;
+      }
       return reply.status(201).send({ id });
     } finally {
-      if (!completed) await app.store.remove(`${workspaceId}/${id}`);
+      if (!keepMaster) await app.store.remove(`${workspaceId}/${id}`);
     }
   });
   app.get<{ Params: { id: string } }>("/api/sources/:id/media", async (req, reply) => {
