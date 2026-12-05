@@ -8,6 +8,7 @@ import type { App } from "../context";
 import { httpError, sendObject, sourceFor } from "../context";
 import { audit } from "../jobs";
 import { checksum, mediaMetadataSchema, UnsupportedMediaError } from "../media";
+import type { StagedMaster } from "../storage";
 
 async function reconcileUpload(
   db: App["db"],
@@ -52,21 +53,20 @@ export function sourceRoutes(app: App): void {
     const { workspaceId, userId } = req.identity;
     const id = randomUUID();
     const scope: [string, string] = [workspaceId, id];
-    const key = `${workspaceId}/${id}/original/master.bin`;
+    let staged: StagedMaster | undefined;
+    let removeMaster: (() => Promise<void>) | undefined;
     let keepMaster = false;
-    let fileFound = false;
     let rawMetadata: unknown;
     let bytes = 0;
     try {
       for await (const part of req.parts()) {
         if (part.type === "file") {
-          if (part.fieldname !== "file" || fileFound) throw httpError(400, "Upload one video file");
-          fileFound = true;
-          const target = await app.store.prepare(key);
+          if (part.fieldname !== "file" || staged) throw httpError(400, "Upload one video file");
+          staged = await app.store.stageMaster(workspaceId, id);
           part.file.on("data", (chunk: Buffer) => {
             bytes += chunk.length;
           });
-          await pipeline(part.file, createWriteStream(target, { flags: "wx", mode: 0o600 }));
+          await pipeline(part.file, createWriteStream(staged.path, { flags: "wx", mode: 0o600 }));
           if (part.file.truncated) throw httpError(413, "Video exceeds the upload size limit");
         } else {
           if (part.fieldname !== "metadata" || rawMetadata !== undefined)
@@ -78,19 +78,23 @@ export function sourceRoutes(app: App): void {
           }
         }
       }
-      if (!fileFound || bytes === 0) throw httpError(400, "A video recording is required");
+      if (!staged || bytes === 0) throw httpError(400, "A video recording is required");
+      const { key, path } = staged;
       const metadata = uploadMetadataSchema.parse(rawMetadata);
       let info: MediaMetadata;
       try {
         info = mediaMetadataSchema.parse(
-          await app.executeMedia<unknown>({ operation: "probe", source: app.store.resolve(key) }),
+          await app.executeMedia<unknown>({ operation: "probe", source: path }),
         );
       } catch (error) {
         if (error instanceof UnsupportedMediaError)
           throw httpError(400, "This file is not a supported playable video recording");
         throw httpError(503, "Media processing is unavailable");
       }
-      const digest = await checksum(app.store.resolve(key));
+      const digest = await checksum(path);
+      removeMaster = await staged.promote();
+      await staged.discard();
+      staged = undefined;
       const rights = {
         sourceAuthorized: true,
         voiceAuthorized: true,
@@ -155,7 +159,11 @@ export function sourceRoutes(app: App): void {
       }
       return reply.status(201).send({ id });
     } finally {
-      if (!keepMaster) await app.store.remove(`${workspaceId}/${id}`);
+      try {
+        if (!keepMaster) await removeMaster?.();
+      } finally {
+        await staged?.discard();
+      }
     }
   });
   app.get<{ Params: { id: string } }>("/api/sources/:id/media", async (req, reply) => {

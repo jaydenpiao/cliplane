@@ -72,6 +72,18 @@ function multipart(meta: object, content: Buffer, fileFirst = false) {
   };
 }
 
+async function observeUploadProbe(source: string) {
+  const directory = path.dirname(source);
+  return {
+    source,
+    directory,
+    bytes: await readFile(source),
+    file: await stat(source),
+    directoryMode: (await stat(directory)).mode & 0o777,
+    workspaceEntries: await readdir(path.dirname(directory)),
+  };
+}
+
 beforeAll(async () => {
   await admin.query(`CREATE SCHEMA ${schema}`);
   await db.migrate();
@@ -225,14 +237,10 @@ describe("authenticated authorized clipping", () => {
     "fails closed when the upload probe executor %s",
     async (outcome) => {
       const dataDir = await mkdtemp(path.join(root, "failed-probe-store-"));
-      const probes: { source: string; bytes: Buffer; permissions: number }[] = [];
+      const probes: Awaited<ReturnType<typeof observeUploadProbe>>[] = [];
       const executeMedia: MediaExecutor = async <T>(request: MediaRequest): Promise<T> => {
         if (request.operation !== "probe") throw new Error("Expected an upload probe");
-        probes.push({
-          source: request.source,
-          bytes: await readFile(request.source),
-          permissions: (await stat(request.source)).mode & 0o777,
-        });
+        probes.push(await observeUploadProbe(request.source));
         if (outcome === "rejects valid media") throw new Error("private decoder diagnostic");
         return {
           durationMs: 3000,
@@ -263,13 +271,15 @@ describe("authenticated authorized clipping", () => {
         const [probe] = probes;
         expect(path.relative(dataDir, probe.source).split(path.sep)).toEqual([
           workspaceId,
-          expect.stringMatching(/^[a-f0-9-]{36}$/),
-          "original",
+          expect.stringMatching(/^\.upload-[a-zA-Z0-9]+$/),
           "master.bin",
         ]);
         expect(probe.bytes).toEqual(video);
-        expect(probe.permissions).toBe(0o600);
-        await expect(stat(probe.source)).rejects.toMatchObject({ code: "ENOENT" });
+        expect(probe.file.mode & 0o777).toBe(0o600);
+        expect(probe.directoryMode).toBe(0o700);
+        expect(probe.workspaceEntries).toEqual([path.basename(probe.directory)]);
+        await expect(stat(probe.directory)).rejects.toMatchObject({ code: "ENOENT" });
+        expect(await readdir(path.join(dataDir, workspaceId))).toEqual([]);
         expect(
           await db.query(
             `SELECT
@@ -617,7 +627,7 @@ describe("authenticated authorized clipping", () => {
   });
 });
 
-describe("upload commit recovery", () => {
+describe("upload commit recovery and local storage", () => {
   let cookie: string;
   let workspaceId: string;
 
@@ -639,9 +649,9 @@ describe("upload commit recovery", () => {
     ({ workspaceId } = identity.json<{ workspaceId: string }>());
   });
 
-  async function upload() {
+  async function upload(target = app) {
     const body = multipart(metadata, video);
-    return app.inject({
+    return target.inject({
       method: "POST",
       url: "/api/sources",
       ...body,
@@ -662,7 +672,7 @@ describe("upload commit recovery", () => {
     )[0];
   }
 
-  async function expectCommittedUpload(id: string) {
+  async function expectCommittedUpload(id: string, store = app.store) {
     const key = `${workspaceId}/${id}/original/master.bin`;
     expect(
       await db.query(
@@ -677,8 +687,41 @@ describe("upload commit recovery", () => {
       },
     ]);
     expect(await uploadCounts()).toEqual({ sources: 1, attestations: 1, jobs: 1, uploads: 1 });
-    expect(await readFile(app.store.resolve(key))).toEqual(video);
+    expect(await readFile(store.resolve(key))).toEqual(video);
   }
+
+  it("publishes the staged original only after probing the private attempt", async () => {
+    const dataDir = await mkdtemp(path.join(root, "promotion-store-"));
+    const probes: Awaited<ReturnType<typeof observeUploadProbe>>[] = [];
+    const executeMedia: MediaExecutor = async <T>(request: MediaRequest, signal?: AbortSignal) => {
+      if (request.operation !== "probe") throw new Error("Expected an upload probe");
+      probes.push(await observeUploadProbe(request.source));
+      return media<T>(request, signal);
+    };
+    const stagingApp = await buildApp({ ...app.config, dataDir }, db, executeMedia);
+    try {
+      const response = await upload(stagingApp);
+      expect(response.statusCode).toBe(201);
+      const { id } = response.json<{ id: string }>();
+      expect(probes).toHaveLength(1);
+      const [probe] = probes;
+      expect(path.relative(dataDir, probe.source).split(path.sep)).toEqual([
+        workspaceId,
+        expect.stringMatching(/^\.upload-[a-zA-Z0-9]+$/),
+        "master.bin",
+      ]);
+      expect(probe.workspaceEntries).toEqual([path.basename(probe.directory)]);
+      expect(probe.bytes).toEqual(video);
+      await expect(stat(probe.directory)).rejects.toMatchObject({ code: "ENOENT" });
+      expect(await readdir(stagingApp.store.resolve(workspaceId))).toEqual([id]);
+      const master = await stagingApp.store.info(`${workspaceId}/${id}/original/master.bin`);
+      expect(master).toMatchObject({ dev: probe.file.dev, ino: probe.file.ino, nlink: 1 });
+      expect(master.mode & 0o777).toBe(0o600);
+      await expectCommittedUpload(id, stagingApp.store);
+    } finally {
+      await stagingApp.close();
+    }
+  });
 
   it("preserves the committed master when the upload loses its COMMIT acknowledgement", async () => {
     const transaction = db.transaction.bind(db);

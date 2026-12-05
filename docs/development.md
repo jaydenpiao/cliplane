@@ -37,7 +37,14 @@ high-severity audit gate; [review scope](research/test-toolchain-security.md) an
 [upstream replacement #48](https://github.com/jaydenpiao/cliplane/issues/48) record
 compatibility and supply-chain limits. Separate bundled copies are outside that pin.
 
-## Upload commit recovery
+## Local upload promotion and commit recovery
+
+The API streams each upload into a private directory on the workspace's data
+volume. It validates and probes the completed file and measures its checksum
+before publishing the original. Promotion reserves the source directory
+exclusively and hard-links the staged file to `original/master.bin`. The data
+volume must support hard links. The API discards staging before writing the
+source transaction. An occupied source directory remains intact.
 
 The upload transaction writes the source, rights attestation, analysis job and
 audit record together. If its acknowledgement is lost after the writes, the
