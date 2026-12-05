@@ -59,6 +59,8 @@ target TLS verification remains open in [#28](https://github.com/jaydenpiao/clip
   with no Docker socket or runner staging mount in its container.
   Its authenticated API fixture verifies the candidate 64 MiB upload limit through the
   isolated probe, with HTTP 413 and no dispatch or persistent writes for one extra byte.
+  An offline duration preflight checks the candidate maximum against the isolated
+  WAV file budget assuming audio spans the full recording.
   Startup still selects native decoding.
   Complete deployment wiring and qualify the actual production workload before
   selecting isolation.

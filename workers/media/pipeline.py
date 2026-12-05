@@ -15,9 +15,10 @@ import wave
 from array import array
 from pathlib import Path
 
+from analysis_audio_budget import ANALYSIS_PCM_SAMPLE_RATE, require_analysis_audio_budget
+
 FORMATS = "mov,matroska,webm,avi,mpeg,mpegts,ogg"
 TIMEOUT = int(os.environ.get("MEDIA_TIMEOUT_SECONDS", "1800"))
-ANALYSIS_PCM_SAMPLE_RATE = 8000
 # EX_DATAERR is reserved for a rejected probe; CPython can exit 2 before the worker starts.
 PROBE_INPUT_REJECTED = 65
 # FFprobe reports AVERROR_INVALIDDATA for bad input and EINVAL for a disallowed demuxer.
@@ -231,13 +232,6 @@ def candidate_windows(
             }
         )
     return suppress(windows)
-
-
-def require_analysis_audio_budget(metadata: dict, pcm_file_limit_bytes: int) -> None:
-    # Round up samples and reserve 4 KiB for the WAV header. PCM is mono s16le.
-    samples = (metadata["durationMs"] * ANALYSIS_PCM_SAMPLE_RATE + 999) // 1000
-    if metadata["hasAudio"] and samples * 2 + 4096 > pcm_file_limit_bytes:
-        raise ValueError("Projected analysis WAV exceeds the isolated file budget")
 
 
 def analyze(source: str | Path, output_dir: Path, *, pcm_file_limit_bytes: int | None = None) -> dict:
