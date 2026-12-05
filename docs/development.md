@@ -77,6 +77,20 @@ returns HTTP 413 before private dispatch, with no additional rows or staged file
 The smoke covers API admission. Startup continues to select native, and the
 target ingress, runtime and workload still require qualification.
 
+## Candidate decoder duration profile
+
+Run `python3 -B workers/media/duration_preflight.py --max-duration-ms 4194048`
+to check a proposed maximum source duration in whole milliseconds. The offline
+command assumes an audio track spans the entire recording and uses the same
+projected WAV file size check as isolated probe and analysis. The inclusive
+limit for that projection is 4,194,048 ms with the current 64 MiB file cap.
+
+The command writes one JSON report with phase `duration-profile-preflight`
+and exits 0 if the proposed duration fits. It exits 2 for invalid arguments
+or a duration that exceeds the audio budget. The report sets
+`decoderIsolationQualified: false`. Target ingress, proxy and render output,
+scratch use and elapsed time still require qualification.
+
 ## Private runner socket preflight
 
 Run this Linux check as the intended local client, in the same UID namespace
