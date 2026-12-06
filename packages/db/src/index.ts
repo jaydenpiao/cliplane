@@ -1,6 +1,10 @@
-import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import pg from "pg";
+import { applyMigrations } from "./migrations";
+
+// List order defines versions starting at 1. Append new files here.
+const migrationFiles = ["001_initial.sql"] as const;
+
 export type Queryable = Pick<pg.Pool, "query">;
 
 export class Database {
@@ -35,20 +39,10 @@ export class Database {
     }
   }
   async migrate(): Promise<void> {
-    const sql = await readFile(new URL("../migrations/001_initial.sql", import.meta.url), "utf8");
-    const checksum = createHash("sha256").update(sql).digest("hex");
-    await this.transaction(async (client) => {
-      await client.query("SELECT pg_advisory_xact_lock(139314823)");
-      await client.query(
-        "CREATE TABLE IF NOT EXISTS schema_migrations(version integer PRIMARY KEY, checksum text NOT NULL, applied_at timestamptz DEFAULT now())",
-      );
-      const { rows } = await client.query("SELECT checksum FROM schema_migrations WHERE version=1");
-      if (rows[0] && rows[0].checksum !== checksum) throw new Error("Applied migration checksum mismatch");
-      if (!rows[0]) {
-        await client.query(sql);
-        await client.query("INSERT INTO schema_migrations(version,checksum) VALUES(1,$1)", [checksum]);
-      }
-    });
+    const migrations = await Promise.all(
+      migrationFiles.map((file) => readFile(new URL(`../migrations/${file}`, import.meta.url))),
+    );
+    await this.transaction((client) => applyMigrations(client, migrations));
   }
   async close(): Promise<void> {
     await this.pool.end();

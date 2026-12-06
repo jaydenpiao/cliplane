@@ -68,7 +68,8 @@ target TLS verification remains open in [#28](https://github.com/jaydenpiao/clip
   separate job execution for managed hosting. Local uploads use private
   attempt staging and atomic no-replace master promotion. The upload route
   reconciles a lost commit acknowledgement against the exact source before
-  removing its master. Complete [account lifecycle #8](https://github.com/jaydenpiao/cliplane/issues/8)
+  removing its master. The database runner validates the complete applied
+  migration history before applying pending migrations. Complete [account lifecycle #8](https://github.com/jaydenpiao/cliplane/issues/8)
   and [restore and rollback drills #19](https://github.com/jaydenpiao/cliplane/issues/19).
 - Verify the private target end to end, including trusted HTTPS, the actual browser workflow
   and persistence on recreation. [#27](https://github.com/jaydenpiao/cliplane/issues/27)
