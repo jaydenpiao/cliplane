@@ -1,8 +1,15 @@
 # ADR 002: PostgreSQL and replaceable local object storage
 
 Accepted for local MVP. PostgreSQL 17 holds all durable workflow state and the queue.
-SQL migrations are transactional and checksum-verified, and database constraints bind
-source/candidate/job workspace pairs. Query boundaries also enforce workspace ownership.
+Database constraints bind source, candidate and job workspace pairs. Query boundaries
+also enforce workspace ownership.
+
+The application bundles an ordered, append-only list of SQL migrations.
+The runner checks every applied SHA-256 against the corresponding file before
+running pending SQL and serializes startup migrations with a PostgreSQL advisory
+transaction lock. Pending SQL and its history entries commit together. Migration 001
+retains its original bytes and history entry. Append trusted SQL that runs inside
+one transaction when extending the schema.
 
 LocalObjectStore implements opaque keys, restricted path resolution and cleanup. Files
 are streamed through authenticated byte-range endpoints, never static/public URLs.

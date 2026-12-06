@@ -39,7 +39,11 @@ Run the complete quality suite. Build the image and web assets, run a synthetic 
 test, verify environment requirements and take a consistent backup. Version the image
 and migrations. For this initial additive schema, rollback means restoring the previous
 application image against the unchanged schema; never drop production data to roll back.
-Applied migrations are immutable and checksum-checked. Add a forward migration for changes.
+Applied migrations are immutable and checksum-checked. Register new SQL files in
+order after the existing migration list. The migration command rejects a gap,
+a changed checksum or a version the build cannot recognize. Before rolling back
+an image, verify its migration history against the database or use an approved
+compatible backup.
 
 No infrastructure, billing, OAuth applications, production deployment, public posts,
 legal-policy publication or production data deletion is performed by repository setup.
